@@ -1,0 +1,223 @@
+"""Background reader: grabs the message column many times a second.
+
+Screen capture is a plain desktop grab (mss / GDI BitBlt) of one small
+rectangle, the same thing screenshot and streaming tools do. The game
+process is never opened, read, hooked or sent input.
+
+At 4K the rectangle is about 640x260 pixels; each grab is downsampled to the
+game's 1080p UI scale and read by phosphor.ocr. Unchanged frames are skipped,
+so an idle screen costs almost nothing.
+"""
+from __future__ import annotations
+
+import csv
+import queue
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from . import ocr, winapi
+from .tracker import Emitted, Tracker
+
+NATIVE_W, NATIVE_H = 1920, 1080
+MARGIN = 3        # extra rows/cols so the 5x5 background filter has context
+
+# Window classes that can carry "MapleStory" in their title but aren't the game
+_NOT_GAME = ("Chrome_WidgetWin", "MozillaWindowClass", "CabinetWClass", "Notepad",
+             "ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "TkTopLevel")
+
+
+@dataclass
+class Status:
+    text: str
+
+
+def new_mss():
+    import mss
+    return (getattr(mss, "MSS", None) or mss.mss)()
+
+
+def grab(sct, rect: tuple[int, int, int, int]) -> np.ndarray:
+    x, y, w, h = rect
+    shot = sct.grab({"left": int(x), "top": int(y), "width": int(w), "height": int(h)})
+    a = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(shot.height, shot.width, 4)
+    return a[..., 2::-1].copy()  # BGRA -> RGB
+
+
+def native_box(cfg) -> tuple[int, int, int, int, int]:
+    """(x, y, w, h, bottom_row) of the area we read, in 1080p UI pixels.
+    bottom_row is the newest line's capital row inside that area."""
+    lines = int(cfg["msg_lines"])
+    right = int(cfg["msg_right"])
+    width = int(cfg["msg_width"])
+    bottom = int(cfg["msg_bottom"])
+    top = bottom - ocr.BOX_TOP - ocr.LINE_H * (lines - 1) - MARGIN
+    y1 = min(NATIVE_H, bottom - ocr.BOX_TOP + ocr.LINE_H + MARGIN)
+    x0 = max(0, right - width)
+    return x0, top, right - x0, y1 - top, bottom - top
+
+
+def screen_rect(game: tuple[int, int, int, int], box) -> tuple[tuple[int, int, int, int], float]:
+    """Map a 1080p box onto the game's client area. Returns (rect, scale)."""
+    gx, gy, gw, gh = game
+    scale = gw / NATIVE_W
+    x, y, w, h = box[:4]
+    return (gx + round(x * scale), gy + round(y * scale), round(w * scale), round(h * scale)), scale
+
+
+def to_native(img: np.ndarray, scale: float, size: tuple[int, int]) -> np.ndarray:
+    k = round(scale)
+    if k >= 1 and abs(scale - k) < 0.01:
+        return img[::k, ::k][:size[1], :size[0]]
+    from PIL import Image
+    return np.asarray(Image.fromarray(img).resize(size, Image.NEAREST))
+
+
+class Reader(threading.Thread):
+    def __init__(self, cfg, out: "queue.Queue") -> None:
+        super().__init__(daemon=True, name="phosphor-loot-reader")
+        self.cfg = cfg
+        self.out = out
+        self.tracker = Tracker()
+        self._stop = threading.Event()
+        self.paused = threading.Event()
+        self._hwnd: int | None = None
+        self._next_find = 0.0
+        self.game_rect: tuple[int, int, int, int] | None = None
+        self.last_native: np.ndarray | None = None
+        self.last_lines: list[ocr.Line] = []
+        self.fps = 0.0
+        self.recorder: Recorder | None = None
+        self.lock = threading.Lock()          # guards tracker.unreadable for the UI
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    # ------------------------------------------------------------ game window
+    def locate_game(self) -> tuple[int, int, int, int] | None:
+        now = time.monotonic()
+        rect = winapi.client_rect(self._hwnd) if self._hwnd else None
+        if rect is None and now >= self._next_find:
+            self._next_find = now + 3.0
+            self._hwnd = winapi.find_window(self.cfg["window_titles"], exclude_titles=("Phosphor Loot",),
+                                            exclude_classes=_NOT_GAME)
+            rect = winapi.client_rect(self._hwnd) if self._hwnd else None
+        self.game_rect = rect
+        return rect
+
+    def _fallback_screen(self, sct) -> tuple[int, int, int, int]:
+        m = sct.monitors[1]                   # primary monitor: assume fullscreen game
+        return m["left"], m["top"], m["width"], m["height"]
+
+    # ---------------------------------------------------------------- loop
+    def run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._loop()
+                return
+            except Exception as e:
+                import traceback
+                from .config import data_dir
+                try:
+                    with (data_dir() / "error.log").open("a", encoding="utf-8") as f:
+                        f.write(time.strftime("%Y-%m-%d %H:%M:%S reader: ") + traceback.format_exc())
+                except OSError:
+                    pass
+                self.out.put(Status(f"READ ERROR: {e}"[:60]))
+                self._stop.wait(5.0)
+
+    def _loop(self) -> None:
+        last_bytes = None
+        frames, fps_t = 0, time.monotonic()
+        with new_mss() as sct:
+            while not self._stop.is_set():
+                period = 1.0 / max(2.0, float(self.cfg["read_hz"]))
+                t0 = time.monotonic()
+                if self.paused.is_set():
+                    self._stop.wait(0.2)
+                    continue
+                game = self.locate_game()
+                found = game is not None
+                if game is None:
+                    game = self._fallback_screen(sct)
+                box = native_box(self.cfg)
+                rect, scale = screen_rect(game, box)
+                try:
+                    img = grab(sct, rect)
+                except Exception as e:   # off-screen, monitor change...
+                    self.out.put(Status(f"CAPTURE FAILED: {e}"[:60]))
+                    self._stop.wait(1.0)
+                    continue
+                nat = to_native(img, scale, (box[2], box[3]))
+                b = nat.tobytes()
+                now = time.monotonic()
+                changed = b != last_bytes
+                if changed:
+                    last_bytes = b
+                    self.last_lines = ocr.read_column(nat, box[4], max_lines=int(self.cfg["msg_lines"]))
+                    self.last_native = nat
+                # unchanged frames still go to the tracker (cheap: no reading),
+                # so messages settle and get counted while the screen sits still
+                with self.lock:
+                    events = self.tracker.update(self.last_lines, now) if self.last_lines else []
+                for ev in events:
+                    self.out.put(ev)
+                rec = self.recorder
+                if rec is not None:
+                    if rec.done(now):
+                        self.recorder = None
+                        self.out.put(Status(f"RECORDED {rec.count} FRAMES"))
+                    elif changed:
+                        rec.add(nat, now, self.last_lines)
+                frames += 1
+                if t0 - fps_t >= 2.0:
+                    self.fps = frames / (t0 - fps_t)
+                    frames, fps_t = 0, t0
+                    self.out.put(Status("" if found else "NO GAME WINDOW - READING SCREEN"))
+                self._stop.wait(max(0.0, period - (time.monotonic() - t0)))
+
+
+class Recorder:
+    """Saves what the reader sees (changed frames only) so a session can be
+    replayed later to tune the reader. Nothing leaves the PC by itself."""
+
+    def __init__(self, folder: Path, seconds: float) -> None:
+        self.folder = folder
+        folder.mkdir(parents=True, exist_ok=True)
+        self.until = time.monotonic() + seconds
+        self.t0 = time.monotonic()
+        self.count = 0
+        self._csv = (folder / "frames.csv").open("w", newline="", encoding="utf-8")
+        self._w = csv.writer(self._csv)
+        self._w.writerow(["frame", "t", "lines"])
+
+    def done(self, now: float) -> bool:
+        if now >= self.until:
+            self._csv.close()
+            return True
+        return False
+
+    def add(self, nat: np.ndarray, now: float, lines) -> None:
+        from PIL import Image
+        self.count += 1
+        name = f"frame_{self.count:05d}.png"
+        Image.fromarray(nat).save(self.folder / name)
+        self._w.writerow([name, f"{now - self.t0:.3f}", " | ".join(l.text for l in lines if l.text)])
+
+
+def replay(folder: Path, bottom_row: int, lines: int = 9) -> list[tuple[float, Emitted]]:
+    """Run a recorded folder through the reader and tracker (for testing)."""
+    from PIL import Image
+    tr = Tracker()
+    out = []
+    with (folder / "frames.csv").open(encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            nat = np.asarray(Image.open(folder / row["frame"]).convert("RGB"))
+            t = float(row["t"])
+            for ev in tr.update(ocr.read_column(nat, bottom_row, max_lines=lines), t):
+                out.append((t, ev))
+    out += [(t, ev) for ev in tr.flush(t + 1.0)]
+    return out

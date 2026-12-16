@@ -1,0 +1,785 @@
+"""The always-on-top CRT overlay for Phosphor Loot (Tkinter)."""
+from __future__ import annotations
+
+import os
+import queue
+import threading
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+import webbrowser
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageTk
+
+from . import glyphs as G
+from . import messages as M
+from . import ocr, themes, updater, winapi
+from .capture import Reader, Recorder, Status
+from .config import APP_NAME, Config, data_dir
+from .monsters import MonsterBook
+from .names import ItemBook
+from .session import Session
+from .tracker import Emitted
+from .version import VERSION
+
+ASSETS = Path(__file__).parent / "assets"
+W_FULL = 320
+UPDATE_CHECK_MS = 6 * 3600 * 1000
+UPDATE_FIRST_MS = 4000
+
+
+def fmt_dur(sec: float) -> str:
+    sec = int(sec)
+    return f"{sec // 3600:02d}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
+
+
+def fmt_int(n: float) -> str:
+    return f"{int(round(n)):,}"
+
+
+class Overlay:
+    def __init__(self) -> None:
+        winapi.set_dpi_aware()
+        self.cfg = Config()
+        self.cfg["click_through"] = False          # never start locked out
+        self.q: "queue.Queue" = queue.Queue()
+        self.cmds: "queue.Queue[str]" = queue.Queue()
+        d = data_dir()
+        self.glyph_path = d / "glyphs.json"
+        self.learned = G.load_learned(self.glyph_path)
+        G.rebuild(self.learned)
+        self.monsters = MonsterBook(d / "monsters.json")
+        self.items_book = ItemBook(d / "items.json")
+        self.session = self._new_session()
+        self.reader = Reader(self.cfg, self.q)
+
+        self.status = ""
+        self.status_until = 0.0
+        self.reader_note = ""
+        self.last_event_text = ""
+        self.upd_q: "queue.Queue[tuple]" = queue.Queue()
+        self.update_rel: updater.Release | None = None
+        self.update_busy: str | None = None
+        self.dialog: Dialog | None = None
+        self.teach_win: tk.Toplevel | None = None
+        self.debug_win: tk.Toplevel | None = None
+        self._closing = False
+        self._menu_open = False
+        self._press_at: tuple[int, int] | None = None
+        self.hits: list[tuple[tuple[int, int, int, int], object]] = []
+
+        self.root = tk.Tk()
+        self.root.report_callback_exception = self._log_exc
+        self.root.title(APP_NAME)
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self._set_alpha()
+        self.root.geometry(f"+{int(self.cfg['x'])}+{int(self.cfg['y'])}")
+        self._fonts()
+        self.canvas = tk.Canvas(self.root, highlightthickness=0, bd=0, cursor="fleur")
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<ButtonPress-1>", self._drag_start)
+        self.canvas.bind("<B1-Motion>", self._drag_move)
+        self.canvas.bind("<ButtonRelease-1>", self._drag_end)
+        self.canvas.bind("<Button-3>", self._menu)
+        self.hotkeys = winapi.Hotkeys(self.cfg["hotkeys"], self.cmds.put)
+        self.root.after_idle(self._after_mapped)
+        self.root.after(250, self._tick)
+        self.root.after(2000, self._keep_on_top)
+        self.root.after(UPDATE_FIRST_MS, self._auto_check)
+        self.root.protocol("WM_DELETE_WINDOW", self.quit)
+        self._report_last_update()
+        self._render()
+
+    # ---------------------------------------------------------------- setup
+    def _new_session(self) -> Session:
+        return Session(self.monsters, self.items_book, map_name=self.cfg["map"],
+                       log_path=data_dir() / "loot_log.csv")
+
+    def _after_mapped(self) -> None:
+        self.root.update_idletasks()
+        try:
+            self.root.wait_visibility()
+        except tk.TclError:
+            pass
+        self._apply_win_styles()
+
+    def _log_exc(self, exc, val, tb) -> None:
+        import traceback
+        try:
+            with (data_dir() / "error.log").open("a", encoding="utf-8") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + "".join(traceback.format_exception(exc, val, tb)))
+        except OSError:
+            pass
+        self.flash("INTERNAL ERROR - SEE error.log", 8)
+
+    def _fonts(self) -> None:
+        ttf = ASSETS / "VT323-Regular.ttf"
+        if ttf.exists():
+            winapi.add_private_font(str(ttf))
+        fams = set(tkfont.families(self.root))
+        if "VT323" in fams:
+            fam, small, mid, big = "VT323", 15, 17, 26
+        else:
+            fam = next((f for f in ("Lucida Console", "Consolas", "Courier New", "DejaVu Sans Mono")
+                        if f in fams), "TkFixedFont")
+            small, mid, big = 9, 10, 16
+        self.f_small = tkfont.Font(family=fam, size=small)
+        self.f_mid = tkfont.Font(family=fam, size=mid)
+        self.f_big = tkfont.Font(family=fam, size=big)
+
+    @property
+    def th(self) -> dict:
+        return themes.get(self.cfg["theme"])
+
+    def _set_alpha(self) -> None:
+        self.root.attributes("-alpha", min(0.99, max(0.3, float(self.cfg["opacity"]))))
+
+    def _apply_win_styles(self) -> None:
+        hwnd = self.root.winfo_id()
+        winapi.set_overlay_styles(hwnd, bool(self.cfg["click_through"]))
+        self._set_alpha()
+        winapi.exclude_from_capture(hwnd, bool(self.cfg["hide_from_capture"]))
+
+    def _keep_on_top(self) -> None:
+        if self._closing:
+            return
+        self.root.after(2000, self._keep_on_top)
+        if not self._menu_open and self.root.state() != "withdrawn":
+            self.root.attributes("-topmost", True)
+            self.root.lift()
+
+    def flash(self, msg: str, seconds: float = 5.0) -> None:
+        self.status = msg
+        self.status_until = time.monotonic() + seconds
+
+    # ---------------------------------------------------------------- loop
+    def _tick(self) -> None:
+        if self._closing:
+            return
+        try:
+            self._drain()
+            self._drain_updates()
+            self._render()
+        finally:
+            self.root.after(250, self._tick)
+
+    def _drain(self) -> None:
+        while True:
+            try:
+                cmd = self.cmds.get_nowait()
+            except queue.Empty:
+                break
+            if cmd == "pause":
+                self.toggle_pause()
+            elif cmd == "clickthrough":
+                self.set_cfg("click_through", not self.cfg["click_through"])
+        while True:
+            try:
+                msg = self.q.get_nowait()
+            except queue.Empty:
+                return
+            if isinstance(msg, Status):
+                if msg.text.startswith(("RECORDED", "READ ERROR", "CAPTURE")):
+                    self.flash(msg.text, 6)
+                else:
+                    self.reader_note = msg.text
+            elif isinstance(msg, Emitted):
+                self.session.handle(msg)
+                self.last_event_text = msg.text
+
+    # ---------------------------------------------------------------- drawing
+    def _render(self) -> None:
+        c, th, s = self.canvas, self.th, self.session
+        c.delete("all")
+        self.hits = []
+        W = max(W_FULL, int(self.f_mid.measure("M") * 32))
+        L, R = 12, W - 12
+        lh = self.f_mid.metrics("linespace")
+        sh = self.f_small.metrics("linespace")
+        y = 8
+
+        def text(x, yy, t, font, color="fg", anchor="nw", glow=True):
+            if glow:
+                for dx, dy in ((-1, 0), (1, 0), (0, 1)):
+                    c.create_text(x + dx, yy + dy, text=t, font=font, anchor=anchor, fill=th["glow"])
+            return c.create_text(x, yy, text=t, font=font, anchor=anchor, fill=th[color])
+
+        def rule(yy):
+            c.create_line(L, yy, R, yy, fill=th["glow"], tags=("rule",))
+
+        def hit(item, action):
+            box = c.bbox(item)
+            if box:
+                self.hits.append((box, action))
+
+        # header
+        text(L, y, "PHOSPHOR LOOT", self.f_small, "dim", glow=False)
+        text(L + self.f_small.measure("PHOSPHOR LOOT "), y, "BETA", self.f_small, "warn", glow=False)
+        clock = fmt_dur(s.elapsed()) + ("  PAUSED" if s.paused else "")
+        text(R, y, clock, self.f_small, "warn" if s.paused else "mid", anchor="ne", glow=False)
+        y += sh
+        it = text(L, y, self._fit(s.map_name.upper(), W - 24, self.f_mid), self.f_mid, "mid")
+        hit(it, self.ask_map)
+        y += lh + 4
+        rule(y)
+        y += 6
+
+        # kills
+        kh = s.per_hour(s.own_kills)
+        text(L, y, f"KILLS {fmt_int(s.own_kills)}", self.f_big)
+        text(R, y + (self.f_big.metrics("linespace") - lh) // 2, f"{fmt_int(kh)}/HR", self.f_mid, "mid", anchor="ne")
+        y += self.f_big.metrics("linespace")
+        rows = s.kill_rows()
+        for label, count, value in rows[: int(self.cfg["max_kill_rows"])]:
+            col = "warn" if value is not None else "fg"
+            it = text(L + 6, y, self._fit(label, W - 120, self.f_small), self.f_small, col)
+            if value is not None:
+                hit(it, lambda v=value: self.ask_monster(v))
+            text(R - 60, y, f"x{count}", self.f_small, "fg", anchor="ne")
+            text(R, y, f"{fmt_int(s.per_hour(count))}/h", self.f_small, "dim", anchor="ne", glow=False)
+            y += sh
+        if len(rows) > int(self.cfg["max_kill_rows"]):
+            text(L + 6, y, f"+{len(rows) - int(self.cfg['max_kill_rows'])} more", self.f_small, "dim", glow=False)
+            y += sh
+        if not rows:
+            text(L + 6, y, "waiting for your first kill...", self.f_small, "dim", glow=False)
+            y += sh
+        elif any(v is not None for _l, _c, v in rows):
+            text(L + 6, y, "click a ? row to name that monster", self.f_small, "dim", glow=False)
+            y += sh
+        if s.share_count:
+            text(L + 6, y, f"party kills {fmt_int(s.share_count)}  +{fmt_int(s.share_exp)} exp", self.f_small, "mid")
+            y += sh
+        y += 4
+        rule(y)
+        y += 6
+
+        # drops
+        items = s.item_rows()
+        text(L, y, "DROPS", self.f_mid)
+        if s.own_kills:
+            text(R, y, "per 100 kills", self.f_small, "dim", anchor="ne", glow=False)
+        y += lh
+        for t in items[: int(self.cfg["max_item_rows"])]:
+            cut = t.name.endswith("...") or "?" in t.name
+            it = text(L + 6, y, self._fit(t.name, W - 130, self.f_small), self.f_small, "warn" if cut else "fg")
+            if cut:
+                hit(it, lambda n=t.name: self.ask_item(n))
+            text(R - 60, y, f"x{fmt_int(t.qty)}", self.f_small, "fg", anchor="ne")
+            if s.own_kills:
+                text(R, y, f"{100 * t.qty / s.own_kills:.1f}", self.f_small, "dim", anchor="ne", glow=False)
+            y += sh
+        if len(items) > int(self.cfg["max_item_rows"]):
+            text(L + 6, y, f"+{len(items) - int(self.cfg['max_item_rows'])} more", self.f_small, "dim", glow=False)
+            y += sh
+        if not items:
+            text(L + 6, y, "nothing picked up yet", self.f_small, "dim", glow=False)
+            y += sh
+        if s.mesos:
+            text(L + 6, y, f"mesos +{fmt_int(s.mesos)}  ({fmt_int(s.per_hour(s.mesos))}/h)", self.f_small, "mid")
+            y += sh
+
+        # footer: status / teach / update
+        y += 4
+        rule(y)
+        y += 4
+        now = time.monotonic()
+        n_teach = len(self.reader.tracker.unreadable)
+        if self.update_busy:
+            foot, col, act = self.update_busy, "warn", None
+        elif self.status and now < self.status_until:
+            foot, col, act = self.status, "warn", None
+        elif self.update_rel:
+            foot, col, act = f"UPDATE {self.update_rel.tag} READY - CLICK", "warn", self.offer_update
+        elif n_teach:
+            foot, col, act = f"{n_teach} LINE{'S' if n_teach > 1 else ''} TO TEACH - CLICK", "warn", self.show_teach
+        elif self.reader_note:
+            foot, col, act = self.reader_note, "dim", None
+        else:
+            foot, col, act = "reading messages", "dim", None
+        it = text(L, y, self._fit(foot, W - 24, self.f_small), self.f_small, col, glow=False)
+        if act:
+            hit(it, act)
+        y += sh + 6
+
+        # scanlines, then keep 1-px rules above them so they never vanish
+        for yy in range(0, y, 3):
+            c.create_line(0, yy, W, yy, fill=th["scan"], stipple="" if winapi.IS_WIN else "gray50", tags=("scan",))
+        c.tag_raise("rule")
+        c.configure(width=W, height=y, bg=th["bg"])
+        self.W = W
+
+    def _fit(self, t: str, room: int, font) -> str:
+        if font.measure(t) <= room:
+            return t
+        while t and font.measure(t + "…") > room:
+            t = t[:-1]
+        return t + "…"
+
+    # ---------------------------------------------------------------- actions
+    def toggle_pause(self) -> None:
+        on = not self.session.paused
+        self.session.pause(on)
+        if on:
+            self.reader.paused.set()
+        else:
+            self.reader.paused.clear()
+
+    def new_session(self) -> None:
+        self.session = self._new_session()
+        self.flash("NEW SESSION", 3)
+
+    def set_cfg(self, key, value) -> None:
+        self.cfg[key] = value
+        self.cfg.save()
+        if key in ("click_through", "hide_from_capture", "opacity"):
+            self._apply_win_styles()
+
+    def ask_map(self) -> None:
+        def ok(v):
+            self.session.set_map(v)
+            self.cfg["map"] = self.session.map_name
+            self.cfg.save()
+        self._prompt("WHICH MAP IS THIS?", "names are remembered per map", self.session.map_name,
+                     lambda t: t.strip() or None, "TYPE A NAME", ok)
+
+    def ask_monster(self, value: int) -> None:
+        self._prompt(f"WHICH MONSTER GIVES {value} EXP?", "as it shows when you kill it", "",
+                     lambda t: t.strip() or None, "TYPE A NAME",
+                     lambda v: self.session.name_value(value, v))
+
+    def ask_item(self, shown: str) -> None:
+        stem = shown[:-3] if shown.endswith("...") else shown
+        self._prompt("FULL ITEM NAME?", f"shown as: {shown}", stem,
+                     lambda t: t.strip() or None, "TYPE THE NAME",
+                     lambda v: self.session.name_item(shown, v))
+
+    def start_recording(self, seconds: int = 60) -> None:
+        folder = data_dir() / "recordings" / time.strftime("%Y%m%d-%H%M%S")
+        self.reader.recorder = Recorder(folder, seconds)
+        self.flash(f"RECORDING {seconds}s...", seconds)
+
+    def open_data(self) -> None:
+        try:
+            os.startfile(str(data_dir()))       # type: ignore[attr-defined]
+        except Exception:
+            webbrowser.open(data_dir().as_uri())
+
+    def _prompt(self, title: str, hint: str, initial: str, parse, bad: str, on_ok) -> None:
+        th = self.th
+        win = tk.Toplevel(self.root, bg=th["bg"], highlightthickness=1, highlightbackground=th["dim"])
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        tk.Label(win, text=title, fg=th["mid"], bg=th["bg"], font=self.f_small).pack(padx=14, pady=(10, 4))
+        var = tk.StringVar(value=initial)
+        ent = tk.Entry(win, textvariable=var, width=24, justify="center", font=self.f_mid,
+                       fg=th["fg"], bg=th["bg"], insertbackground=th["fg"], relief="flat",
+                       highlightthickness=1, highlightbackground=th["dim"], highlightcolor=th["fg"])
+        ent.pack(padx=14)
+        tk.Label(win, text=hint, fg=th["dim"], bg=th["bg"], font=self.f_small).pack(padx=14, pady=(4, 0))
+        msg = tk.Label(win, text="ENTER = OK   ESC = CANCEL", fg=th["dim"], bg=th["bg"], font=self.f_small)
+        msg.pack(padx=14, pady=(2, 10))
+
+        def ok(_e=None):
+            v = parse(var.get())
+            if v is None:
+                msg.configure(text=bad, fg=th["warn"])
+                return
+            win.destroy()
+            on_ok(v)
+
+        ent.bind("<Return>", ok)
+        ent.bind("<KP_Enter>", ok)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.update_idletasks()
+        x, y = self._menu_pos(win, self.root.winfo_rootx(), self.root.winfo_rooty())
+        win.geometry(f"+{x}+{y}")
+        win.after(50, lambda: (winapi.foreground(win.winfo_id()), ent.focus_force(), ent.select_range(0, "end")))
+        self._prompt_win = win
+
+    # ---------------------------------------------------------------- teaching
+    def show_teach(self) -> None:
+        """Lines the reader couldn't fully read: type what they say, it learns the letters."""
+        if self.teach_win and self.teach_win.winfo_exists():
+            self.teach_win.destroy()
+        th = self.th
+        with self.reader.lock:
+            pending = list(self.reader.tracker.unreadable)[-5:]
+        if not pending:
+            return
+        win = tk.Toplevel(self.root, bg=th["bg"], highlightthickness=1, highlightbackground=th["dim"])
+        win.title("Phosphor Loot - teach the reader")
+        win.attributes("-topmost", True)
+        self.teach_win = win
+        tk.Label(win, text="TYPE EXACTLY WHAT EACH LINE SAYS (CHECK IN GAME), THEN ENTER",
+                 fg=th["mid"], bg=th["bg"], font=self.f_small).pack(anchor="w", padx=10, pady=(8, 4))
+        self._teach_imgs = []
+        for e in reversed(pending):
+            row = tk.Frame(win, bg=th["bg"])
+            row.pack(fill="x", padx=10, pady=4)
+            bm = np.asarray(e.bitmap)
+            run = ocr._main_run(ocr._segments(bm))       # just the message, not stray specks
+            if run:
+                bm = bm[:, max(0, run[0][0] - 2):run[-1][1] + 3]
+            img = Image.fromarray((bm * 255).astype(np.uint8))
+            img = img.resize((img.width * 3, img.height * 3), Image.NEAREST)
+            ph = ImageTk.PhotoImage(img)
+            self._teach_imgs.append(ph)
+            tk.Label(row, image=ph, bg="black").pack(anchor="w")
+            var = tk.StringVar(value=e.text)
+            ent = tk.Entry(row, textvariable=var, width=48, font=self.f_mid, fg=th["fg"], bg=th["bg"],
+                           insertbackground=th["fg"], relief="flat", highlightthickness=1,
+                           highlightbackground=th["dim"], highlightcolor=th["fg"])
+            ent.pack(anchor="w", fill="x")
+            note = tk.Label(row, text="", fg=th["dim"], bg=th["bg"], font=self.f_small)
+            note.pack(anchor="w")
+            ent.bind("<Return>", lambda _e, e=e, var=var, note=note, row=row: self._teach(e, var.get(), note, row))
+        tk.Label(win, text="ESC = CLOSE", fg=th["dim"], bg=th["bg"], font=self.f_small).pack(anchor="w", padx=10, pady=(0, 8))
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.after(200, lambda: win.winfo_exists() and winapi.exclude_from_capture(win.winfo_id(), True))
+
+    def _teach(self, entry, typed: str, note: tk.Label, row: tk.Frame) -> None:
+        try:
+            learned = ocr.learn_from_line(entry.bitmap, typed)
+        except ValueError as err:
+            note.configure(text=str(err).upper(), fg=self.th["warn"])
+            return
+        for ch, specs in learned.items():
+            have = self.learned.setdefault(ch, [])
+            for sp in specs:
+                if sp not in have:
+                    have.append(sp)
+        G.save_learned(self.glyph_path, self.learned)
+        G.rebuild(self.learned)
+        ocr.clear_cache()
+        old = M.parse(entry.text, entry.colour)
+        new = M.parse(typed, entry.colour)
+        if isinstance(old, M.Pickup) and isinstance(new, M.Pickup) and old.name != new.name:
+            self.session.rename_item(old.name, new.name)
+        with self.reader.lock:
+            if entry in self.reader.tracker.unreadable:
+                self.reader.tracker.unreadable.remove(entry)
+        letters = "".join(sorted(learned)) or "nothing new"
+        note.configure(text=f"LEARNED: {letters}", fg=self.th["fg"])
+        row.after(1200, row.destroy)
+
+    def show_debug(self) -> None:
+        """What the reader sees right now, and what it read."""
+        if self.debug_win and self.debug_win.winfo_exists():
+            self.debug_win.lift()
+            return
+        th = self.th
+        win = tk.Toplevel(self.root, bg=th["bg"])
+        win.title("Phosphor Loot - what it sees")
+        win.attributes("-topmost", True)
+        self.debug_win = win
+        win.after(200, lambda: win.winfo_exists() and winapi.exclude_from_capture(win.winfo_id(), True))
+        img_l = tk.Label(win, bg=th["bg"])
+        img_l.pack(anchor="w", padx=8, pady=8)
+        txt = tk.Label(win, fg=th["fg"], bg=th["bg"], font=self.f_small, justify="left", anchor="w")
+        txt.pack(anchor="w", padx=8, pady=(0, 8))
+
+        def refresh():
+            if not win.winfo_exists():
+                return
+            nat = self.reader.last_native
+            if nat is not None:
+                im = Image.fromarray(nat).resize((nat.shape[1] * 2, nat.shape[0] * 2), Image.NEAREST)
+                ph = ImageTk.PhotoImage(im)
+                img_l.configure(image=ph)
+                img_l.image = ph
+            lines = [f"{l.slot}: [{l.colour or '-':6}] {l.text}" for l in self.reader.last_lines if l.text]
+            g = self.reader.game_rect
+            txt.configure(text="\n".join(lines[::-1] or ["(no messages)"]) +
+                          f"\n\ngame window: {'%dx%d' % (g[2], g[3]) if g else 'not found (reading screen)'}"
+                          f"   reads/s: {self.reader.fps:.0f}"
+                          f"   last shift: {self.reader.tracker.last_shift}")
+            win.after(250, refresh)
+
+        refresh()
+
+    # ---------------------------------------------------------------- window
+    def quit(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        if self.dialog:
+            self.dialog.close()
+        if self.root.winfo_viewable():
+            self.cfg["x"], self.cfg["y"] = self.root.winfo_rootx(), self.root.winfo_rooty()
+        self.cfg.save()
+        self.monsters.save()
+        self.items_book.save()
+        self.reader.stop()
+        self.hotkeys.stop()
+        self.root.destroy()
+
+    def _drag_start(self, e) -> None:
+        self._dx, self._dy = e.x, e.y
+        self._press_at = (e.x_root, e.y_root)
+
+    def _drag_move(self, e) -> None:
+        self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+
+    def _drag_end(self, e) -> None:
+        start, self._press_at = self._press_at, None
+        if start and abs(e.x_root - start[0]) < 4 and abs(e.y_root - start[1]) < 4:
+            for (x0, y0, x1, y1), action in self.hits:       # a click, not a drag
+                if x0 - 3 <= e.x <= x1 + 3 and y0 - 2 <= e.y <= y1 + 2:
+                    action()
+                    return
+        if self.root.winfo_viewable():
+            self.cfg["x"], self.cfg["y"] = self.root.winfo_rootx(), self.root.winfo_rooty()
+        self.cfg.save()
+
+    def _menu(self, e) -> None:
+        th = self.th
+        mk = lambda parent: tk.Menu(parent, tearoff=0, bg=th["bg"], fg=th["fg"],  # noqa: E731
+                                    activebackground=th["glow"], activeforeground=th["fg"], font=self.f_small)
+        m = mk(self.root)
+        hk = self.cfg["hotkeys"]
+        m.add_command(label=("Resume" if self.session.paused else "Pause") + f"    [{hk['pause']}]",
+                      command=self.toggle_pause)
+        m.add_command(label="New session", command=self.new_session)
+        m.add_command(label="Set map name...", command=self.ask_map)
+        m.add_separator()
+        n = len(self.reader.tracker.unreadable)
+        m.add_command(label=f"Teach the reader ({n})...", command=self.show_teach,
+                      state="normal" if n else "disabled")
+        m.add_command(label="What it sees...", command=self.show_debug)
+        m.add_command(label="Record messages for 60 s (for Talus)", command=self.start_recording)
+        m.add_command(label="Open data folder", command=self.open_data)
+        m.add_separator()
+        v2 = tk.BooleanVar(value=self.cfg["click_through"])
+        m.add_checkbutton(label=f"Click-through    [{hk['clickthrough']}]", variable=v2,
+                          command=lambda: self.set_cfg("click_through", not self.cfg["click_through"]))
+        v3 = tk.BooleanVar(value=self.cfg["hide_from_capture"])
+        m.add_checkbutton(label="Hide overlay from screen capture", variable=v3,
+                          command=lambda: self.set_cfg("hide_from_capture", not self.cfg["hide_from_capture"]))
+        sub = mk(m)
+        ov = tk.DoubleVar(value=round(float(self.cfg["opacity"]), 2))
+        for p in (0.5, 0.65, 0.8, 0.9, 0.99):
+            sub.add_radiobutton(label=f"{int(round(p * 100))}%", value=p, variable=ov,
+                                command=lambda p=p: self.set_cfg("opacity", p))
+        m.add_cascade(label="Opacity", menu=sub)
+        pal = mk(m)
+        tv = tk.StringVar(value=self.cfg["theme"])
+        group = None
+        for key, name, grp, _col in themes.PALETTES:
+            if grp != group:
+                group = grp
+                pal.add_command(label=f"-- {grp.upper()} --", state="disabled")
+            pal.add_radiobutton(label=name, value=key, variable=tv, command=lambda k=key: self.set_cfg("theme", k))
+        m.add_cascade(label="Color palette", menu=pal)
+        m.add_separator()
+        if self.update_rel:
+            m.add_command(label=f"Install update {self.update_rel.tag}...", command=self.offer_update)
+        m.add_command(label="Check for updates", command=lambda: self.check_updates(manual=True))
+        av = tk.BooleanVar(value=bool(self.cfg.get("auto_update", True)))
+        m.add_checkbutton(label="Check for updates automatically", variable=av,
+                          command=lambda: self.set_cfg("auto_update", not self.cfg.get("auto_update", True)))
+        m.add_command(label=f"{APP_NAME} {self._version_label()} (beta)", state="disabled")
+        m.add_separator()
+        m.add_command(label="Exit", command=self.quit)
+        self._menu_vars = (v2, v3, ov, tv, av)
+        x, y = self._menu_pos(m, e.x_root, e.y_root)
+        self._menu_open = True
+        winapi.foreground(self.root.winfo_id())
+        try:
+            m.tk_popup(x, y)
+        finally:
+            m.grab_release()
+            self.root.after(300, lambda: setattr(self, "_menu_open", False))
+
+    def _menu_pos(self, m, cx: int, cy: int) -> tuple[int, int]:
+        m.update_idletasks()
+        mw, mh = m.winfo_reqwidth(), m.winfo_reqheight()
+        ox, oy = self.root.winfo_rootx(), self.root.winfo_rooty()
+        ow, oh = self.root.winfo_width(), self.root.winfo_height()
+        left, top, right, bottom = winapi.work_area(self.root.winfo_id()) or (
+            0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+        if ox + ow + 4 + mw <= right:
+            x = ox + ow + 4
+        elif ox - 4 - mw >= left:
+            x = ox - 4 - mw
+        else:
+            x = min(max(cx, left), right - mw)
+            return int(x), int(oy + oh + 4 if oy + oh + 4 + mh <= bottom else max(top, oy - 4 - mh))
+        return int(x), int(max(top, min(max(cy - 10, top), bottom - mh)))
+
+    # ---------------------------------------------------------------- updates
+    @staticmethod
+    def _version_label() -> str:
+        return f"v{VERSION}" if updater.parse_version(VERSION) else "(from source)"
+
+    def _report_last_update(self) -> None:
+        try:
+            result = updater.take_result()
+        except OSError:
+            return
+        if result == "ok":
+            self.flash(f"UPDATED TO {self._version_label().upper()}", 6)
+        elif result == "fail":
+            self.flash("UPDATE FAILED - OLD VERSION KEPT", 8)
+
+    def _auto_check(self) -> None:
+        if self._closing:
+            return
+        self.root.after(UPDATE_CHECK_MS, self._auto_check)
+        if self.cfg.get("auto_update", True) and updater.parse_version(VERSION) and not self.update_busy:
+            self.check_updates(manual=False)
+
+    def check_updates(self, manual: bool) -> None:
+        if manual:
+            self.flash("CHECKING FOR UPDATES...", 10)
+
+        def work():
+            try:
+                self.upd_q.put(("checked", updater.latest_release(), manual, None))
+            except Exception as e:
+                self.upd_q.put(("checked", None, manual, str(e) or "UPDATE CHECK FAILED"))
+        threading.Thread(target=work, daemon=True, name="loot-update-check").start()
+
+    def _drain_updates(self) -> None:
+        while True:
+            try:
+                msg = self.upd_q.get_nowait()
+            except queue.Empty:
+                return
+            kind = msg[0]
+            if kind == "checked":
+                _k, rel, manual, err = msg
+                mine = updater.parse_version(VERSION)
+                if err:
+                    if manual:
+                        self.flash(err.upper()[:60], 5)
+                elif rel and mine and updater.is_newer(rel.version, mine):
+                    self.update_rel = rel
+                    if manual:
+                        self.status_until = 0
+                        self.offer_update()
+                elif manual:
+                    if not mine:
+                        self.flash(f"LATEST IS {rel.tag} - GIT PULL" if rel else "NO RELEASES YET", 6)
+                    else:
+                        self.flash(f"UP TO DATE ({self._version_label().upper()})", 4)
+            elif kind == "progress":
+                self.update_busy = f"DOWNLOADING {int(msg[1] * 100)}%"
+            elif kind == "ready":
+                self._install(msg[1], msg[2])
+                if self._closing:
+                    return
+            elif kind == "failed":
+                self.update_busy = None
+                self.flash(f"UPDATE FAILED: {msg[1]}"[:60], 8)
+
+    def _dialog(self, title: str, body: str, buttons) -> None:
+        if self.dialog:
+            self.dialog.close()
+        self.dialog = Dialog(self, title, body, buttons)
+
+    def offer_update(self) -> None:
+        rel = self.update_rel
+        if rel is None or self.update_busy:
+            return
+        open_page = lambda: webbrowser.open(rel.page_url)  # noqa: E731
+        where = updater.app_dir()
+        if where is None:
+            self._dialog("UPDATE AVAILABLE", f"{rel.tag} is out. You're running {APP_NAME} from source: "
+                         "update with `git pull` (or download the zip).", [("DOWNLOAD PAGE", open_page), ("OK", None)])
+            return
+        problem = updater.location_problem(where)
+        if problem:
+            self._dialog("CAN'T UPDATE HERE", problem, [("DOWNLOAD MANUALLY", open_page), ("OK", None)])
+            return
+        if not rel.asset_url:
+            self._dialog("UPDATE AVAILABLE", f"{rel.tag} is out but has no {updater.ASSET} yet. "
+                         "It may still be building - try again in a few minutes.",
+                         [("DOWNLOAD PAGE", open_page), ("OK", None)])
+            return
+        self._dialog(f"UPDATE {rel.tag} AVAILABLE",
+                     f"You have {self._version_label()}. {APP_NAME} will download the update, close, "
+                     "swap in the new files and reopen.\n\nYour monster names, item names, taught "
+                     "letters and log are saved separately and are kept.",
+                     [("INSTALL", self._start_download), ("WHAT'S NEW", open_page), ("LATER", None)])
+
+    def _start_download(self) -> None:
+        rel = self.update_rel
+        if rel is None or self.update_busy:
+            return
+        self.update_busy = "DOWNLOADING 0%"
+        stage = updater.staging_dir()
+
+        def work():
+            try:
+                stage.mkdir(parents=True, exist_ok=True)
+                z = updater.download(rel, stage / updater.ASSET, progress=lambda f: self.upd_q.put(("progress", f)))
+                self.upd_q.put(("progress", 1.0))
+                self.upd_q.put(("ready", updater.extract(z, stage / "new"), rel))
+            except updater.UpdateError as e:
+                self.upd_q.put(("failed", str(e)))
+            except Exception as e:
+                self.upd_q.put(("failed", type(e).__name__.upper()))
+        threading.Thread(target=work, daemon=True, name="loot-update-download").start()
+
+    def _install(self, new, rel) -> None:
+        self.update_busy = "INSTALLING..."
+        try:
+            bat = updater.write_helper(updater.staging_dir(), updater.app_dir(), new, rel.tag, os.getpid())
+            updater.launch_helper(bat)
+        except Exception as e:
+            self.update_busy = None
+            msg = str(e) if isinstance(e, updater.UpdateError) else type(e).__name__.upper()
+            self.flash(f"UPDATE FAILED: {msg}"[:60], 8)
+            return
+        self.quit()
+
+    def run(self) -> None:
+        self.reader.start()
+        self.root.mainloop()
+
+
+class Dialog:
+    def __init__(self, app: Overlay, title: str, body: str, buttons) -> None:
+        self.app = app
+        th = app.th
+        self.win = w = tk.Toplevel(app.root, bg=th["dim"], padx=1, pady=1)
+        w.overrideredirect(True)
+        w.attributes("-topmost", True)
+        inner = tk.Frame(w, bg=th["bg"], padx=12, pady=10, highlightthickness=1, highlightbackground=th["glow"])
+        inner.pack(fill="both", expand=True)
+        width = max(280, app.f_mid.measure("M") * 34)
+        tk.Label(inner, text=title, bg=th["bg"], fg=th["warn"], font=app.f_mid, anchor="w").pack(fill="x")
+        tk.Label(inner, text=body, bg=th["bg"], fg=th["fg"], font=app.f_small, anchor="w",
+                 justify="left", wraplength=width).pack(fill="x", pady=(6, 10))
+        row = tk.Frame(inner, bg=th["bg"])
+        row.pack(fill="x")
+        for label, action in buttons:
+            b = tk.Label(row, text=f"[ {label} ]", bg=th["bg"], fg=th["mid"], font=app.f_small, cursor="hand2")
+            b.pack(side="left", padx=(0, 10))
+            b.bind("<Enter>", lambda e, b=b: b.configure(fg=th["fg"], bg=th["glow"]))
+            b.bind("<Leave>", lambda e, b=b: b.configure(fg=th["mid"], bg=th["bg"]))
+            b.bind("<Button-1>", lambda e, a=action: self._click(a))
+        w.bind("<Escape>", lambda e: self.close())
+        w.update_idletasks()
+        root = app.root
+        dw, dh = w.winfo_reqwidth(), w.winfo_reqheight()
+        ox, oy, ow = root.winfo_rootx(), root.winfo_rooty(), root.winfo_width()
+        left, top, right, bottom = winapi.work_area(root.winfo_id()) or (
+            0, 0, root.winfo_screenwidth(), root.winfo_screenheight())
+        x = ox + ow + 6 if ox + ow + 6 + dw <= right else max(left, ox - 6 - dw)
+        w.geometry(f"+{int(x)}+{int(min(max(oy, top), bottom - dh))}")
+
+    def _click(self, action) -> None:
+        self.close()
+        if action:
+            action()
+
+    def close(self) -> None:
+        if self.win.winfo_exists():
+            self.win.destroy()
+        if self.app.dialog is self:
+            self.app.dialog = None

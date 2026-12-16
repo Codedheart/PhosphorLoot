@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# PyInstaller build output
+build/
+dist/
+*.spec
+PhosphorLoot-windows.zip
+
+# Written by build.bat / the release workflow from the git tag
+phosphor/_build_version.py
+
+# Font is fetched by run.bat / build.bat
+phosphor/assets/VT323-Regular.ttf
+phosphor/assets/VT323-OFL.txt

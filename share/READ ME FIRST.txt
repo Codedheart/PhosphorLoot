@@ -1,0 +1,18 @@
+PHOSPHOR LOOT (BETA) - kills & drops counter for MapleStory Classic
+===================================================================
+
+1. Start PhosphorLoot.exe (if Windows says "protected your PC":
+   More info > Run anyway).
+2. Play. Your own kills (white EXP text) and pickups are counted.
+   Party members' kills (yellow EXP text) are listed separately.
+3. Click a "? 84 EXP" line to say which monster that is.
+   Click the map line to name the map.
+4. If the footer says "LINES TO TEACH", click it and type what the
+   line says - the reader learns the new letters.
+
+Right-click the overlay for the menu (pause, new session, colours,
+click-through, "What it sees", updates).
+Ctrl+Shift+F10 = pause      Ctrl+Shift+F11 = click-through
+
+It only takes screenshots of the message area - it never touches the
+game itself. Your data is in %APPDATA%\PhosphorLoot.
