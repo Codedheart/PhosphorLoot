@@ -18,6 +18,7 @@ class Kill:
     value: int
     factor: float
     name: str | None
+    map: str = ""
 
 
 @dataclass
@@ -100,14 +101,14 @@ class Session:
     def _own_kill(self, value: int) -> None:
         name, new_factor = self.monsters.see_kill(value, self.map_name)
         f = self.monsters.factor.get(self.map_name, 1.0)
-        k = Kill(self.clock(), value, f, name)
+        k = Kill(self.clock(), value, f, name, self.map_name)
         self.kills.append(k)
         self.own_exp += value
         self.last_kill = k
         if new_factor is not None:
             # the party changed: kills since then can be named with the new factor
             for old in self.kills[-12:]:
-                if old.name is None:
+                if old.name is None and old.map == self.map_name:
                     n = self.monsters.name(old.value, self.map_name, new_factor)
                     if n:
                         old.name, old.factor = n, new_factor
@@ -119,7 +120,7 @@ class Session:
         self.monsters.label(value, name, self.map_name)
         self.monsters.save()
         for k in self.kills:
-            if k.name is None:
+            if k.name is None and k.map == self.map_name:
                 k.name = self.monsters.name(k.value, self.map_name, k.factor)
 
     def name_item(self, shown: str, full: str) -> None:

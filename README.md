@@ -36,7 +36,16 @@ DROPS                    per 100 kills
 
 The kill message only shows EXP, not the monster. The first time a new EXP
 value shows up, it's listed as `? 84 EXP`. Click it and type the monster's name.
-Names are remembered per map. Set the map with a click on the map line.
+Names are remembered per map.
+
+## The map name
+
+The app reads the map name off the minimap, wherever you've dragged it, and
+switches automatically when you change maps. The first time a map uses a letter
+it hasn't seen, the footer says **NEW MAP NAME - CLICK TO TEACH**: type the
+two lines exactly as the minimap shows them, once. With the minimap closed the
+app keeps the last map; you can also turn this off in the menu and type the
+map name yourself.
 
 In a party everyone's EXP is scaled by the same factor, so when your
 numbers change because someone joins or leaves, the app looks for one factor
@@ -64,6 +73,7 @@ Everything lives in `%APPDATA%\PhosphorLoot`:
 | `monsters.json` | your monster names (per map) |
 | `items.json` | full item names you've seen |
 | `glyphs.json` | letters you taught the reader |
+| `map_glyphs.json` | minimap letters you taught it |
 | `loot_log.csv` | every kill, share and pickup with a timestamp |
 | `recordings\` | frames from *Record messages* |
 
@@ -80,6 +90,8 @@ Hotkeys: `Ctrl+Shift+F10` pause, `Ctrl+Shift+F11` click-through.
 
 * Game at 4K (or any 16:9 size). The UI is laid out at 1920x1080 and scaled,
   so other sizes should work, but only 4K has been tested.
+* Monster names aren't known per map yet (no monster data is bundled), so you
+  name each monster once.
 * The message column is fixed in Classic. If it ever moves, `msg_right`,
   `msg_bottom` and `msg_width` in `config.json` describe where it is (in
   1920x1080 pixels).

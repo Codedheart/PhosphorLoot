@@ -15,8 +15,8 @@ from PIL import Image, ImageTk
 
 from . import glyphs as G
 from . import messages as M
-from . import ocr, themes, updater, winapi
-from .capture import Reader, Recorder, Status
+from . import minimap, ocr, themes, updater, winapi
+from .capture import MapSeen, Reader, Recorder, Status
 from .config import APP_NAME, Config, data_dir
 from .monsters import MonsterBook
 from .names import ItemBook
@@ -54,6 +54,11 @@ class Overlay:
         self.items_book = ItemBook(d / "items.json")
         self.session = self._new_session()
         self.reader = Reader(self.cfg, self.q)
+        self.map_glyph_path = d / "map_glyphs.json"
+        self.map_font = minimap.load(self.map_glyph_path)
+        self.reader.map_font = self.map_font
+        self.map_seen: MapSeen | None = None      # latest minimap read
+        self._map_votes: tuple[str, int] = ("", 0)
 
         self.status = ""
         self.status_until = 0.0
@@ -189,6 +194,30 @@ class Overlay:
             elif isinstance(msg, Emitted):
                 self.session.handle(msg)
                 self.last_event_text = msg.text
+            elif isinstance(msg, MapSeen):
+                self._on_map(msg)
+
+    def _on_map(self, seen: MapSeen) -> None:
+        """Switch maps when the minimap shows the same new name twice in a row."""
+        self.map_seen = seen
+        if seen.place is None or not (seen.street.readable or seen.place.readable):
+            return
+        if "?" in seen.street.text + seen.place.text:
+            return                                    # unknown letters: footer offers teaching
+        name = minimap.full_name(seen.street.text, seen.place.text)
+        last, n = self._map_votes
+        n = n + 1 if name == last else 1
+        self._map_votes = (name, n)
+        if n >= 2 and name != self.session.map_name:
+            self.session.set_map(name)
+            self.cfg["map"] = name
+            self.cfg.save()
+            self.flash(f"MAP: {name.upper()}", 4)
+
+    def _map_needs_teaching(self) -> bool:
+        seen = self.map_seen
+        return bool(seen and seen.place is not None and self.cfg.get("auto_map", True)
+                    and "?" in seen.street.text + seen.place.text)
 
     # ---------------------------------------------------------------- drawing
     def _render(self) -> None:
@@ -294,6 +323,8 @@ class Overlay:
             foot, col, act = self.status, "warn", None
         elif self.update_rel:
             foot, col, act = f"UPDATE {self.update_rel.tag} READY - CLICK", "warn", self.offer_update
+        elif self._map_needs_teaching():
+            foot, col, act = "NEW MAP NAME - CLICK TO TEACH", "warn", self.teach_map
         elif n_teach:
             foot, col, act = f"{n_teach} LINE{'S' if n_teach > 1 else ''} TO TEACH - CLICK", "warn", self.show_teach
         elif self.reader_note:
@@ -339,6 +370,14 @@ class Overlay:
             self._apply_win_styles()
 
     def ask_map(self) -> None:
+        if self._map_needs_teaching():
+            self.teach_map()
+            return
+        seen = self.map_seen
+        if seen and seen.place is not None and self.cfg.get("auto_map", True):
+            self.flash("MAP NAME COMES FROM THE MINIMAP", 4)
+            return
+
         def ok(v):
             self.session.set_map(v)
             self.cfg["map"] = self.session.map_name
@@ -466,6 +505,62 @@ class Overlay:
         note.configure(text=f"LEARNED: {letters}", fg=self.th["fg"])
         row.after(1200, row.destroy)
 
+    def _map_debug(self) -> str:
+        seen = self.map_seen
+        if not self.cfg.get("auto_map", True):
+            return "off"
+        if not seen or seen.place is None:
+            return "not found (open the minimap)"
+        return f"{seen.street.text} / {seen.place.text}  at {seen.anchor}"
+
+    def teach_map(self) -> None:
+        """The minimap shows letters we don't know: type the name once."""
+        seen = self.map_seen
+        if not seen or not seen.masks:
+            return
+        th = self.th
+        win = tk.Toplevel(self.root, bg=th["bg"], highlightthickness=1, highlightbackground=th["dim"])
+        win.title("Phosphor Loot - new map name")
+        win.attributes("-topmost", True)
+        tk.Label(win, text="TYPE THE TWO LINES OF THE MAP NAME EXACTLY AS THE MINIMAP SHOWS THEM",
+                 fg=th["mid"], bg=th["bg"], font=self.f_small).pack(anchor="w", padx=10, pady=(8, 4))
+        self._map_imgs, vars_ = [], []
+        for mask, rd in zip(seen.masks, (seen.street, seen.place)):
+            cols = np.where(mask.any(axis=0))[0]
+            if not len(cols):
+                continue
+            bm = mask[:, max(0, cols[0] - 2):cols[-1] + 3]
+            img = Image.fromarray((bm * 255).astype(np.uint8))
+            ph = ImageTk.PhotoImage(img.resize((img.width * 3, img.height * 3), Image.NEAREST))
+            self._map_imgs.append(ph)
+            tk.Label(win, image=ph, bg="black").pack(anchor="w", padx=10)
+            v = tk.StringVar(value=rd.text)
+            tk.Entry(win, textvariable=v, width=40, font=self.f_mid, fg=th["fg"], bg=th["bg"],
+                     insertbackground=th["fg"], relief="flat", highlightthickness=1,
+                     highlightbackground=th["dim"], highlightcolor=th["fg"]).pack(anchor="w", fill="x", padx=10, pady=(0, 6))
+            vars_.append((mask, v))
+        note = tk.Label(win, text="ENTER = SAVE   ESC = CLOSE", fg=th["dim"], bg=th["bg"], font=self.f_small)
+        note.pack(anchor="w", padx=10, pady=(0, 8))
+
+        def ok(_e=None):
+            learned_all: dict = {}
+            try:
+                for mask, v in vars_:
+                    for ch, specs in minimap.learn(mask, v.get(), self.map_font).items():
+                        learned_all.setdefault(ch, []).extend(specs)
+            except ValueError as err:
+                note.configure(text=str(err).upper(), fg=th["warn"])
+                return
+            self.map_font.add(learned_all)
+            minimap.save(self.map_glyph_path, self.map_font)
+            self.reader.next_map = 0.0                 # read it again right away
+            win.destroy()
+            self.flash("LEARNED: " + ("".join(sorted(learned_all)) or "NOTHING NEW"), 5)
+
+        win.bind("<Return>", ok)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.after(200, lambda: win.winfo_exists() and winapi.exclude_from_capture(win.winfo_id(), True))
+
     def show_debug(self) -> None:
         """What the reader sees right now, and what it read."""
         if self.debug_win and self.debug_win.winfo_exists():
@@ -496,7 +591,8 @@ class Overlay:
             txt.configure(text="\n".join(lines[::-1] or ["(no messages)"]) +
                           f"\n\ngame window: {'%dx%d' % (g[2], g[3]) if g else 'not found (reading screen)'}"
                           f"   reads/s: {self.reader.fps:.0f}"
-                          f"   last shift: {self.reader.tracker.last_shift}")
+                          f"   last shift: {self.reader.tracker.last_shift}"
+                          f"\nminimap: {self._map_debug()}")
             win.after(250, refresh)
 
         refresh()
@@ -545,6 +641,9 @@ class Overlay:
                       command=self.toggle_pause)
         m.add_command(label="New session", command=self.new_session)
         m.add_command(label="Set map name...", command=self.ask_map)
+        vm = tk.BooleanVar(value=bool(self.cfg.get("auto_map", True)))
+        m.add_checkbutton(label="Read map name from the minimap", variable=vm,
+                          command=lambda: self.set_cfg("auto_map", not self.cfg.get("auto_map", True)))
         m.add_separator()
         n = len(self.reader.tracker.unreadable)
         m.add_command(label=f"Teach the reader ({n})...", command=self.show_teach,
@@ -584,7 +683,7 @@ class Overlay:
         m.add_command(label=f"{APP_NAME} {self._version_label()} (beta)", state="disabled")
         m.add_separator()
         m.add_command(label="Exit", command=self.quit)
-        self._menu_vars = (v2, v3, ov, tv, av)
+        self._menu_vars = (v2, v3, ov, tv, av, vm)
         x, y = self._menu_pos(m, e.x_root, e.y_root)
         self._menu_open = True
         winapi.foreground(self.root.winfo_id())

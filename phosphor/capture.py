@@ -19,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import ocr, winapi
+from . import minimap, ocr, winapi
 from .tracker import Emitted, Tracker
 
 NATIVE_W, NATIVE_H = 1920, 1080
@@ -33,6 +33,18 @@ _NOT_GAME = ("Chrome_WidgetWin", "MozillaWindowClass", "CabinetWClass", "Notepad
 @dataclass
 class Status:
     text: str
+
+
+@dataclass
+class MapSeen:
+    """What the minimap says right now (None reads = no minimap on screen)."""
+    street: "minimap.Read | None"
+    place: "minimap.Read | None"
+    masks: list
+    anchor: tuple[int, int] | None
+
+
+MAP_EVERY = 2.0      # seconds between minimap checks (map changes aren't urgent)
 
 
 def new_mss():
@@ -92,6 +104,10 @@ class Reader(threading.Thread):
         self.fps = 0.0
         self.recorder: Recorder | None = None
         self.lock = threading.Lock()          # guards tracker.unreadable for the UI
+        self.map_font = minimap.MapFont()     # the UI swaps in the learned one
+        self.map_anchor: tuple[int, int] | None = None
+        self.next_map = 0.0                   # set to 0 to check the minimap right away
+        self.last_map: MapSeen | None = None
 
     def stop(self) -> None:
         self._stop.set()
@@ -151,6 +167,12 @@ class Reader(threading.Thread):
                     self.out.put(Status(f"CAPTURE FAILED: {e}"[:60]))
                     self._stop.wait(1.0)
                     continue
+                if self.cfg.get("auto_map", True) and t0 >= self.next_map:
+                    self.next_map = t0 + MAP_EVERY
+                    try:
+                        self._check_map(sct, game)
+                    except Exception:
+                        self.map_anchor = None
                 nat = to_native(img, scale, (box[2], box[3]))
                 b = nat.tobytes()
                 now = time.monotonic()
@@ -178,6 +200,40 @@ class Reader(threading.Thread):
                     frames, fps_t = 0, t0
                     self.out.put(Status("" if found else "NO GAME WINDOW - READING SCREEN"))
                 self._stop.wait(max(0.0, period - (time.monotonic() - t0)))
+
+
+    # ---------------------------------------------------------------- minimap
+    def _grab_native(self, sct, game, box) -> np.ndarray:
+        rect, scale = screen_rect(game, box)
+        return to_native(grab(sct, rect), scale, (box[2], box[3]))
+
+    def _check_map(self, sct, game) -> None:
+        """Find the minimap (anywhere, it can be dragged) and read its name."""
+        anchor = None
+        if self.map_anchor is not None:
+            # cheap: look just around where it was
+            bx, by = self.map_anchor
+            x0, y0 = max(0, bx - 460), max(0, by - 4)
+            x1 = min(NATIVE_W, bx + minimap.BTN_W + 8)
+            y1 = min(NATIVE_H, by + minimap.LINE_TOPS[1] + minimap.LINE_H + 4)
+            nat = self._grab_native(sct, game, (x0, y0, x1 - x0, y1 - y0))
+            hit = minimap.find(nat)
+            if hit is not None:
+                anchor = (hit[0] + x0, hit[1] + y0)
+                local = (hit[0], hit[1])
+        if anchor is None:
+            nat = self._grab_native(sct, game, (0, 0, NATIVE_W, NATIVE_H))
+            local = minimap.find(nat)
+            anchor = local
+        self.map_anchor = anchor
+        if anchor is None:
+            self.next_map = time.monotonic() + 3 * MAP_EVERY   # full-screen search: back off
+            seen = MapSeen(None, None, [], None)
+        else:
+            street, place, masks = minimap.read_name(nat, local, self.map_font)
+            seen = MapSeen(street, place, masks, anchor)
+        self.last_map = seen
+        self.out.put(seen)
 
 
 class Recorder:

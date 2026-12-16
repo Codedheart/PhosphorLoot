@@ -30,6 +30,7 @@ DEFAULTS: dict = {
     "msg_lines": 9,             # how many lines up we read
     "read_hz": 20,              # reads per second (messages scroll fast)
     "map": "This map",
+    "auto_map": True,           # read the map name off the minimap
     "x": 80,
     "y": 80,
     "opacity": 0.9,
