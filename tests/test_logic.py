@@ -114,7 +114,7 @@ def em(ev):
 
 def test_session_counts_and_rates(tmp_path):
     clk = Clock()
-    s = Session(MonsterBook(), ItemBook(), map_name="Deep", log_path=tmp_path / "log.csv", clock=clk)
+    s = Session(MonsterBook(), ItemBook(), map_name="Deep", log_path=tmp_path / "log.csv", clock=clk, idle_sec=0)
     for _ in range(3):
         s.handle(em(M.Exp(84, True)))
         s.handle(em(M.PartyBonus(17)))
@@ -135,7 +135,7 @@ def test_session_counts_and_rates(tmp_path):
 
 def test_paused_session_ignores_events_and_time():
     clk = Clock()
-    s = Session(MonsterBook(), ItemBook(), clock=clk)
+    s = Session(MonsterBook(), ItemBook(), clock=clk, idle_sec=0)
     clk.t = 100
     s.pause(True)
     s.handle(em(M.Exp(84, True)))
@@ -194,3 +194,71 @@ def test_cut_names_never_seen_in_full_still_fold_misreads():
     book.resolve("Golden Stirge Wing", "m")                    # finally seen in full
     assert book.resolve("Golden Stirge...", "m") == "Golden Stirge Wing"
     assert "Golden Stirge..." not in book.names
+
+
+def _exp_at(s, clk, t, value=50):
+    clk.t = t
+    s.handle(Emitted(t, M.Exp(value, True), "You received EXP (+%d)" % value, 1))
+
+
+class _Clk:
+    def __init__(self): self.t = 0.0
+    def __call__(self): return self.t
+
+
+def test_clock_only_runs_while_exp_keeps_coming():
+    clk = _Clk()
+    s = Session(MonsterBook(), ItemBook(), clock=clk, idle_sec=10)
+    clk.t = 30
+    assert s.elapsed() == 0 and s.idle            # nothing until the first EXP
+    _exp_at(s, clk, 30)
+    clk.t = 35
+    assert s.elapsed() == 5 and not s.idle
+    _exp_at(s, clk, 38)                            # 8 s of fighting
+    clk.t = 300                                    # walked away
+    assert s.elapsed() == 18 and s.idle            # 8 + the 10 s timeout
+    _exp_at(s, clk, 300)                           # back in combat
+    clk.t = 304
+    assert s.elapsed() == 22 and not s.idle
+
+
+def test_party_bonus_counts_as_combat_and_pickups_do_not():
+    clk = _Clk()
+    s = Session(MonsterBook(), ItemBook(), clock=clk, idle_sec=10)
+    _exp_at(s, clk, 0)
+    clk.t = 5
+    s.handle(Emitted(5, M.PartyBonus(10), "Bonus EXP for PARTY (+10)", 2))
+    clk.t = 14
+    s.handle(Emitted(14, M.Meso(40), "You have gained mesos (+40)", 3))
+    assert s.mesos == 40                           # still counted
+    clk.t = 100
+    assert s.elapsed() == 15                       # 5 + 10, the meso didn't extend it
+
+
+def test_manual_pause_with_idle_on():
+    clk = _Clk()
+    s = Session(MonsterBook(), ItemBook(), clock=clk, idle_sec=10)
+    _exp_at(s, clk, 0)
+    clk.t = 4
+    s.pause(True)
+    clk.t = 500
+    assert s.elapsed() == 4
+    s.pause(False)
+    clk.t = 600
+    assert s.elapsed() == 4                        # waits for the next EXP
+    _exp_at(s, clk, 600)
+    clk.t = 603
+    assert s.elapsed() == 7
+
+
+def test_turning_idle_off_and_on_keeps_time():
+    clk = _Clk()
+    s = Session(MonsterBook(), ItemBook(), clock=clk, idle_sec=10)
+    _exp_at(s, clk, 0)
+    clk.t = 50
+    s.set_idle(0)                                  # 10 s counted so far
+    clk.t = 60
+    assert s.elapsed() == 20
+    s.set_idle(10)
+    clk.t = 90
+    assert s.elapsed() == 20

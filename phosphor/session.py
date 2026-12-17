@@ -47,6 +47,13 @@ class Session:
     mesos: int = 0
     items: dict[str, ItemTally] = field(default_factory=dict)
     last_kill: Kill | None = None
+    # Idle pause: the clock only runs while EXP keeps coming. After
+    # ``idle_sec`` without any EXP line (yours or a party share) you're out
+    # of combat - AFK, in town, shopping - and the clock stops until the next
+    # EXP. 0 = off (the clock always runs, like a stopwatch).
+    idle_sec: float = 10.0
+    active: float = 0.0
+    last_exp_at: float | None = None
 
     def __post_init__(self) -> None:
         self.started = self.clock()
@@ -54,11 +61,40 @@ class Session:
     # ---------------------------------------------------------------- time
     def elapsed(self) -> float:
         end = self.paused_at if self.paused_at is not None else self.clock()
-        return max(0.0, end - self.started - self.paused_total)
+        if self.idle_sec <= 0:
+            return max(0.0, end - self.started - self.paused_total)
+        gap = 0.0 if self.last_exp_at is None else min(max(0.0, end - self.last_exp_at), self.idle_sec)
+        return self.active + gap
+
+    @property
+    def idle(self) -> bool:
+        """Out of combat: no EXP for ``idle_sec`` (the clock is stopped)."""
+        if self.idle_sec <= 0 or self.paused:
+            return False
+        return self.last_exp_at is None or self.clock() - self.last_exp_at > self.idle_sec
+
+    def _saw_exp(self) -> None:
+        now = self.clock()
+        if self.last_exp_at is not None:
+            self.active += min(max(0.0, now - self.last_exp_at), self.idle_sec)
+        self.last_exp_at = now
+
+    def set_idle(self, seconds: float) -> None:
+        """Change the idle timeout without losing the time counted so far."""
+        now = self.paused_at if self.paused_at is not None else self.clock()
+        self.active = self.elapsed()
+        self.started = now - self.active          # so switching it off continues from here
+        self.paused_total = 0.0
+        self.last_exp_at = None if seconds > 0 else self.last_exp_at
+        self.idle_sec = float(seconds)
 
     def pause(self, on: bool) -> None:
         if on and self.paused_at is None:
-            self.paused_at = self.clock()
+            now = self.clock()
+            if self.idle_sec > 0:
+                self.active = self.elapsed()          # bank the time up to now
+                self.last_exp_at = None
+            self.paused_at = now
         elif not on and self.paused_at is not None:
             self.paused_total += self.clock() - self.paused_at
             self.paused_at = None
@@ -76,6 +112,8 @@ class Session:
         if self.paused:
             return
         ev = em.event
+        if isinstance(ev, (M.Exp, M.PartyBonus)):
+            self._saw_exp()
         if isinstance(ev, M.Exp):
             if ev.own:
                 self._own_kill(ev.amount)

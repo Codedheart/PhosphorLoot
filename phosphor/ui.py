@@ -101,7 +101,8 @@ class Overlay:
     # ---------------------------------------------------------------- setup
     def _new_session(self) -> Session:
         return Session(self.monsters, self.items_book, map_name=self.cfg["map"],
-                       log_path=data_dir() / "loot_log.csv")
+                       log_path=data_dir() / "loot_log.csv",
+                       idle_sec=float(self.cfg.get("idle_pause_sec", 10)))
 
     def _after_mapped(self) -> None:
         self.root.update_idletasks()
@@ -275,8 +276,10 @@ class Overlay:
         # header
         text(L, y, "PHOSPHOR LOOT", self.f_small, "dim", glow=False)
         text(L + self.f_small.measure("PHOSPHOR LOOT "), y, "BETA", self.f_small, "warn", glow=False)
-        clock = fmt_dur(s.elapsed()) + ("  PAUSED" if s.paused else "")
-        text(R, y, clock, self.f_small, "warn" if s.paused else "mid", anchor="ne", glow=False)
+        idle = s.idle
+        clock = fmt_dur(s.elapsed()) + ("  PAUSED" if s.paused else "  IDLE" if idle else "")
+        text(R, y, clock, self.f_small, "warn" if s.paused else "dim" if idle else "mid",
+             anchor="ne", glow=False)
         y += sh
         it = text(L, y, self._fit(s.map_name.upper(), W - 24, self.f_mid), self.f_mid, "mid")
         hit(it, self.ask_map)
@@ -396,6 +399,8 @@ class Overlay:
         self.cfg.save()
         if key in ("click_through", "hide_from_capture", "opacity"):
             self._apply_win_styles()
+        if key == "idle_pause_sec":
+            self.session.set_idle(float(value))
 
     def ask_map(self) -> None:
         if self._map_needs_teaching():
@@ -672,6 +677,12 @@ class Overlay:
         m.add_command(label=("Resume" if self.session.paused else "Pause") + f"    [{hk['pause']}]",
                       command=self.toggle_pause)
         m.add_command(label="New session", command=self.new_session)
+        idl = mk(m)
+        iv = tk.IntVar(value=int(self.cfg.get("idle_pause_sec", 10)))
+        for secs, lbl in ((0, "Off (always count)"), (10, "After 10 s"), (30, "After 30 s"), (60, "After 1 min")):
+            idl.add_radiobutton(label=lbl, value=secs, variable=iv,
+                                command=lambda v=secs: self.set_cfg("idle_pause_sec", v))
+        m.add_cascade(label="Stop the clock when no EXP", menu=idl)
         m.add_command(label="Set map name...", command=self.ask_map)
         vm = tk.BooleanVar(value=bool(self.cfg.get("auto_map", True)))
         m.add_checkbutton(label="Read map name from the minimap", variable=vm,
