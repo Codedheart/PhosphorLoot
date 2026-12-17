@@ -36,6 +36,7 @@ import numpy as np
 from . import messages
 from .ocr import Line
 
+MAX_WAIT_SEC = 1.2         # ...and at most this long hoping for a clean (exactly matched) read
 SETTLE_SEC = 0.3           # collect a few reads before deciding what a message says
 MAX_SHIFT = 4              # more new messages than this in 1/20 s doesn't happen
 GLITCH_FRAMES = 3          # frames of nonsense before we accept a completely new column
@@ -85,16 +86,24 @@ class Entry:
     bitmap: object = None       # ink mask of the cleanest read (for teaching the reader)
     best_unknown: int = 1 << 30
 
+    weights: Counter = field(default_factory=Counter)   # read -> summed confidence
+
     @property
     def text(self) -> str:
         if not self.reads:
             return ""
-        # most frequent read that makes sense; unreadable letters count against it
-        def score(kv):
-            t, n = kv
+        # the read that makes sense and was seen most *confidently*: a clean
+        # read on a dark patch beats three smudged ones over a busy background
+        def score(t):
             ok = messages.parse(t, "white") is not None
-            return (ok, n - 2 * t.count("?"), -t.count("?"))
-        return max(self.reads.items(), key=score)[0]
+            return (ok, self.weights[t] - 2 * t.count("?"), self.reads[t])
+        return max(self.reads, key=score)
+
+    @property
+    def confidence(self) -> float:
+        """Average read quality of the current best read (1.0 = all exact)."""
+        t = self.text
+        return self.weights[t] / self.reads[t] if t and self.reads[t] else 0.0
 
     @property
     def colour(self) -> str:
@@ -105,6 +114,7 @@ class Entry:
 
     def add(self, line: Line, now: float) -> None:
         self.reads[line.text] += 1
+        self.weights[line.text] += max(0.05, getattr(line, "quality", 1.0))
         q = line.text.count("?")
         if line.bitmap is not None and q <= self.best_unknown:
             self.bitmap, self.best_unknown = line.bitmap, q
@@ -120,6 +130,7 @@ class Emitted:
     event: messages.Event
     text: str
     entry_id: int
+    confidence: float = 1.0     # how cleanly the text was read (1.0 = every letter exact)
 
 
 class Tracker:
@@ -271,12 +282,12 @@ class Tracker:
             return None
         text = e.text
         ev = messages.parse(text, e.colour)
-        if ev is not None and (final or not messages.needs_better_read(ev, text)
-                               or now - e.first_seen >= 3 * SETTLE_SEC):
+        sure = e.confidence >= 0.9 and not messages.needs_better_read(ev, text)
+        if ev is not None and (final or sure or now - e.first_seen >= MAX_WAIT_SEC):
             e.emitted = True
             if "?" in text:
                 self._remember_unreadable(e)
-            return Emitted(e.first_seen, ev, text, e.id)
+            return Emitted(e.first_seen, ev, text, e.id, e.confidence)
         if final or (ev is None and now - e.first_seen >= 2.0):
             e.emitted = True
             self._remember_unreadable(e)

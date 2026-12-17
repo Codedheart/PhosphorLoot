@@ -168,9 +168,11 @@ class Overlay:
             self._watch_reader()
             self._drain()
             self._drain_updates()
-            self._render()
+            if not self._closing:            # an update install can close us mid-tick
+                self._render()
         finally:
-            self.root.after(250, self._tick)
+            if not self._closing:
+                self.root.after(250, self._tick)
 
     def _watch_reader(self) -> None:
         """If the reader thread ever stops going round (it shouldn't), log it and

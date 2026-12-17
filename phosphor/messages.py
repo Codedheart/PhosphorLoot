@@ -18,8 +18,13 @@ from dataclasses import dataclass
 _NUM = r"(\d[\d.,]*)"
 _TAIL_NUM = re.compile(r"\(\s*\+\s*" + _NUM + r"\s*\)\s*$")
 _ITEM = re.compile(
-    r"^(?P<name>.+?)\s*(?:x|\?|\.{1,3})\s*(?P<qty>\d[\d.,]*)\s+ea[^()]{0,5}?ed\.?\s*\((?P<cat>[^)]*)\)\s*$")
-_ITEM_SINGLE = re.compile(r"^(?P<name>.+?)\s+ea[^()]{0,5}?ed\.?\s*\((?P<cat>[^)]*)\)\s*$")
+    r"^(?P<name>.+?)\s*(?:x|\?|\.{1,3})\s*(?P<qty>\d[\d.,]*)\s+ea[^()]{0,5}?ed\.?\s*\((?P<cat>[^)]*)\)?\s*\S{0,3}$")
+# "x1" with the 1 smudged ("x'", "xh", "x+h"): the count is almost always 1
+_ITEM_SMUDGED_QTY = re.compile(
+    r"^(?P<name>.+?)\s+x\s*[^\d\s]{1,3}\s+ea[^()]{0,5}?ed\.?\s*\((?P<cat>[^)]*)\)?\s*\S{0,3}$")
+_ITEM_SINGLE = re.compile(r"^(?P<name>.+?)\s+ea[^()]{0,5}?ed\.?\s*\((?P<cat>[^)]*)\)?\s*\S{0,3}$")
+# stray bits of a smudged "x1" left on the end of a name ("Decayed Charm c1", "... xh")
+_NAME_TAIL_JUNK = re.compile(r"(\s+(?:x\S{0,3}|c1|\?\s*\S?|\S?1))+$")
 _MESO = [re.compile(r"mesos?\D{0,12}\(\s*\+\s*" + _NUM + r"\s*\)", re.I),
          re.compile(r"\+?\s*" + _NUM + r"\s*mesos?", re.I)]
 
@@ -105,11 +110,14 @@ def parse(text: str, colour: str) -> Event | None:
     m = _ITEM.match(text)
     if m:
         qty = parse_int(m.group("qty"))
-        if qty:
-            return Pickup(m.group("name").strip(), qty, _category(m.group("cat")))
+        if qty and _real_name(_clean_name(m.group("name"))):
+            return Pickup(_clean_name(m.group("name")), qty, _category(m.group("cat")))
+    m = _ITEM_SMUDGED_QTY.match(text)
+    if m and _real_name(_clean_name(m.group("name"))):
+        return Pickup(_clean_name(m.group("name")), 1, _category(m.group("cat")))
     m = _ITEM_SINGLE.match(text)
-    if m and "?" not in m.group("cat"):
-        return Pickup(m.group("name").strip(), 1, _category(m.group("cat")))
+    if m and _category(m.group("cat")) and _real_name(_clean_name(m.group("name"))):
+        return Pickup(_clean_name(m.group("name")), 1, _category(m.group("cat")))
 
     for rx in _MESO:
         mm = rx.search(text)
@@ -118,16 +126,34 @@ def parse(text: str, colour: str) -> Event | None:
     return None
 
 
+def _clean_name(name: str) -> str:
+    name = " ".join(name.split())
+    if not name.endswith("..."):
+        name = _NAME_TAIL_JUNK.sub("", name).strip()
+    return name
+
+
+def _real_name(name: str) -> bool:
+    """A scrap like "c1" or "+1" (part of a covered line) isn't an item name."""
+    return sum(ch.isalpha() for ch in name) >= 3
+
+
 def _category(raw: str) -> str:
-    raw = raw.strip()
+    """Etc / Use / Equip / Setup / Cash, even when smudged ("Et..", "E l.c",
+    "Use(.+"). Empty when it really can't be told."""
+    letters = re.sub(r"[^A-Za-z?]", "", raw).lower()
+    if not letters:
+        return ""
     for c in CATEGORIES:
-        if raw.lower() == c.lower():
+        if letters == c.lower() or letters.startswith(c.lower()):
             return c
-    # one unreadable letter: "E?c" -> Etc
+    from difflib import SequenceMatcher
+    best, score = "", 0.0
     for c in CATEGORIES:
-        if len(raw) == len(c) and all(a == b or a == "?" for a, b in zip(raw.lower(), c.lower())):
-            return c
-    return raw if "?" not in raw else ""
+        r = SequenceMatcher(None, letters.replace("?", ""), c.lower()).ratio()
+        if r > score:
+            best, score = c, r
+    return best if score >= 0.5 else ""
 
 
 def needs_better_read(ev: Event | None, text: str) -> bool:

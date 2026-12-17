@@ -80,6 +80,7 @@ class Line:
     strength: float           # average ink gain: drops as the line fades
     unknown: list = field(default_factory=list)   # bitmaps we couldn't read
     bitmap: np.ndarray | None = None              # the line's ink mask (for teaching)
+    quality: float = 1.0                          # share of letters read exactly (not guessed)
 
     @property
     def readable(self) -> bool:
@@ -139,12 +140,15 @@ def decode_mask(mask: np.ndarray, table: dict[bytes, str] | None = None,
     pieces: list[tuple[int, str]] = []      # (gap before, chars)
     unknown: list[np.ndarray] = []
     prev_end = None
+    stats: dict = {}
     for x0, x1 in segs:
         gap = 0 if prev_end is None else x0 - prev_end
         bmp = mask[:, x0:x1]
-        chars = _read_run(bmp, table, fuzzy)
+        chars = _read_run(bmp, table, fuzzy, stats)
         if chars is None:
             chars = _fit_run(bmp, fuzzy)
+            if chars is not None:
+                stats["guessed"] = stats.get("guessed", 0) + len(chars)
         if chars is None:
             if bmp.sum() <= 3:
                 continue                     # a speck of background, not a glyph
@@ -157,7 +161,13 @@ def decode_mask(mask: np.ndarray, table: dict[bytes, str] | None = None,
         if i and _is_space(gap, pieces[i - 1][1][-1], chars[0]):
             out.append(" ")
         out.append(chars)
-    return "".join(out), unknown
+    text = "".join(out)
+    n = max(1, sum(len(c) for _g, c in pieces))
+    LAST_QUALITY[0] = 1.0 - (stats.get("guessed", 0) + 2 * text.count("?")) / n
+    return text, unknown
+
+
+LAST_QUALITY = [1.0]     # how sure the last decode_mask was (1.0 = every letter an exact match)
 
 
 def _is_space(gap: int, left: str, right: str) -> bool:
@@ -174,7 +184,7 @@ def _is_space(gap: int, left: str, right: str) -> bool:
 MAX_RUN = 64        # wider ink runs are background, not touching letters: don't search them
 
 
-def _read_run(bmp: np.ndarray, table, fuzzy) -> str | None:
+def _read_run(bmp: np.ndarray, table, fuzzy, stats: dict | None = None) -> str | None:
     """A run of touching glyphs (usually just one). Exact lookup first, then
     peel known glyphs off the left ("TY" in PARTY touch), then a tolerant match.
     Remembers what each tail reads as, so the search stays quick however the
@@ -202,6 +212,8 @@ def _read_run(bmp: np.ndarray, table, fuzzy) -> str | None:
                         break
             if res is None:
                 res = G.fuzzy_match(part, fuzzy)
+                if res is not None and stats is not None:
+                    stats["guessed"] = stats.get("guessed", 0) + len(res)
         memo[x] = res
         return res
 
@@ -270,14 +282,15 @@ def read_column(rgb_native: np.ndarray, bottom_top: int, max_lines: int = 9,
         hit = _CACHE.get(ck) if table is None and fuzzy is None else None
         if hit is None:
             hit = decode_mask(m, table, fuzzy)
+            hit = (hit[0], hit[1], LAST_QUALITY[0])
             if table is None and fuzzy is None:
                 if len(_CACHE) > 2000:
                     _CACHE.clear()
                 _CACHE[ck] = hit
-        text, unknown = hit
+        text, unknown, quality = hit
         px = gain[y0:y0 + LINE_H][m]
         strength = float(np.minimum(px[:, 0], px[:, 1]).mean()) if len(px) else 0.0
-        lines.append(Line(slot, text.strip(), classify_colour(px), strength, unknown, m.copy()))
+        lines.append(Line(slot, text.strip(), classify_colour(px), strength, unknown, m.copy(), quality))
     return lines
 
 

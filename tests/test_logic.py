@@ -151,3 +151,46 @@ def test_new_monster_is_not_mistaken_for_a_party_change():
     for _ in range(6):
         assert mb.see_kill(84, "m") == (None, None)
     assert mb.factor.get("m", 1.0) == 1.0
+
+
+# ---------------------------------------------------------------- misreads (2 h session)
+def test_smudged_counts_categories_and_scraps():
+    assert M.parse("Golden Stirge... x' earned. (Etc)", "grey") == M.Pickup("Golden Stirge...", 1, "Etc")
+    assert M.parse("Decayed Charm c1 earned. (Etc)", "grey") == M.Pickup("Decayed Charm", 1, "Etc")
+    assert M.parse("Decayed Charm x1 earned. (E l.c", "grey") == M.Pickup("Decayed Charm", 1, "Etc")
+    assert M.parse("White Potion x1 earned. (Use(.+", "grey") == M.Pickup("White Potion", 1, "Use")
+    assert M.parse("c1 earned. (Etc)", "grey") is None          # a scrap, not an item
+
+
+def test_misread_names_fold_into_the_real_one():
+    book = ItemBook()
+    book.resolve("Decayed Charm", "m")
+    for bad in ("Decayed Charn", "Decayed Cr arm", "l .oecayed Charm", "EDecayed Charm",
+                "????????????ed Charm", "Decayed Charm xh"):
+        assert book.resolve(bad, "m", sure=False) == "Decayed Charm", bad
+    assert book.names == {"Decayed Charm"}
+
+
+def test_similar_but_different_items_stay_apart():
+    book = ItemBook()
+    for n in ("Red Potion", "Red Potion Box", "Blue Snail Shell", "Red Snail Shell",
+              "Giant Tree's Bough", "Giant Tree's Bounty"):
+        assert book.resolve(n, "m") == n
+
+
+def test_unsure_new_names_need_two_sightings():
+    book = ItemBook()
+    assert book.resolve("Jr. Boogie Horn", "m", sure=False) == "Jr. Boogie Horn"
+    assert "Jr. Boogie Horn" not in book.names
+    book.resolve("Jr. Boogie Horn", "m", sure=False)
+    assert "Jr. Boogie Horn" in book.names
+
+
+def test_cut_names_never_seen_in_full_still_fold_misreads():
+    book = ItemBook()
+    book.resolve("Golden Stirge...", "m")
+    assert book.resolve("Golc.len Stirge...", "m", sure=False) == "Golden Stirge..."
+    assert book.resolve("Goiden ?tirge...", "m", sure=False) == "Golden Stirge..."
+    book.resolve("Golden Stirge Wing", "m")                    # finally seen in full
+    assert book.resolve("Golden Stirge...", "m") == "Golden Stirge Wing"
+    assert "Golden Stirge..." not in book.names

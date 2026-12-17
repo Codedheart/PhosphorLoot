@@ -87,7 +87,7 @@ class Session:
             self.bonus_exp += ev.amount
             self._log("party_bonus", "", ev.amount)
         elif isinstance(ev, M.Pickup):
-            name = self.items_book.resolve(ev.name, self.map_name)
+            name = self.items_book.resolve(ev.name, self.map_name, sure=em.confidence >= 0.95)
             tally = self.items.setdefault(name, ItemTally(name, ev.category))
             tally.qty += ev.qty
             tally.pickups += 1
@@ -143,7 +143,7 @@ class Session:
         self.map_name = name.strip() or "This map"
 
     def _merge_cut_names(self) -> None:
-        for key in [k for k in self.items if k.endswith("...") or "?" in k]:
+        for key in [k for k in self.items if k not in self.items_book.names or k.endswith("...")]:
             full = self.items_book.lookup(key, self.map_name)
             if full and full != key:
                 src = self.items.pop(key)
