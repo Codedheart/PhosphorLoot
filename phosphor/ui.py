@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageTk
 
-from . import glyphs as G
+from . import history, glyphs as G
 from . import messages as M
 from . import minimap, ocr, themes, updater, winapi
 from .capture import MapSeen, Reader, Recorder, Status
@@ -27,8 +27,8 @@ from .version import VERSION
 ASSETS = Path(__file__).parent / "assets"
 W_FULL = 320
 DOUBLE_MS = 300            # a click on a link waits this long in case it's a double-click
-UPDATE_CHECK_MS = 6 * 3600 * 1000
-UPDATE_FIRST_MS = 4000
+UPDATE_CHECK_MS = 3600 * 1000      # while running: look for a newer release hourly (just a notice)
+STARTUP_UPDATE_SEC = 60            # at launch: give up updating after this long and start tracking
 
 
 def fmt_dur(sec: float) -> str:
@@ -54,6 +54,7 @@ class Overlay:
         self.monsters = MonsterBook(d / "monsters.json")
         self.items_book = ItemBook(d / "items.json")
         self.session = self._new_session()
+        self.mark = history.mark(self.session)       # start of the current stretch on this map
         self.reader = Reader(self.cfg, self.q)
         self.map_glyph_path = d / "map_glyphs.json"
         self.map_font = minimap.load(self.map_glyph_path)
@@ -77,6 +78,8 @@ class Overlay:
         self.hits: list[tuple[tuple[int, int, int, int], object]] = []
         self.scroll = {"kills": 0, "items": 0}       # first row shown in each list
         self.scroll_areas: list[tuple[int, int, str, int]] = []   # (top, bottom, list, max offset)
+        self.row_hits: list[tuple[int, int, str, str]] = []        # (top, bottom, list, label): right-click to hide
+        self.history_win: tk.Toplevel | None = None
         self._click_job: str | None = None
 
         self.root = tk.Tk()
@@ -101,7 +104,7 @@ class Overlay:
         self.root.after_idle(self._after_mapped)
         self.root.after(250, self._tick)
         self.root.after(2000, self._keep_on_top)
-        self.root.after(UPDATE_FIRST_MS, self._auto_check)
+        self._starting = True              # until the launch-time update check is done
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
         self._report_last_update()
         self._render()
@@ -248,10 +251,17 @@ class Overlay:
         n = n + 1 if name == last else 1
         self._map_votes = (name, n)
         if n >= 2 and name != self.session.map_name:
-            self.session.set_map(name)
-            self.cfg["map"] = name
-            self.cfg.save()
+            self._change_map(name)
             self.flash(f"MAP: {name.upper()}", 4)
+
+    def _change_map(self, name: str) -> None:
+        """New map: the stretch on the old one goes into the training history."""
+        if name.strip() and name.strip() != self.session.map_name:
+            history.save(self.session, self.mark)
+            self.session.set_map(name)
+            self.mark = history.mark(self.session)
+        self.cfg["map"] = self.session.map_name
+        self.cfg.save()
 
     def _map_needs_teaching(self) -> bool:
         seen = self.map_seen
@@ -264,6 +274,7 @@ class Overlay:
         c.delete("all")
         self.hits = []
         self.scroll_areas = []
+        self.row_hits = []
         W = max(W_FULL, int(self.f_mid.measure("M") * 32))
         L, R = 12, W - 12
         lh = self.f_mid.metrics("linespace")
@@ -308,7 +319,8 @@ class Overlay:
         text(L, y, f"KILLS {fmt_int(s.own_kills)}", self.f_big)
         text(R, y + (self.f_big.metrics("linespace") - lh) // 2, f"{fmt_int(kh)}/HR", self.f_mid, "mid", anchor="ne")
         y += self.f_big.metrics("linespace")
-        rows = s.kill_rows()
+        hidden_m = set(self.cfg.get("hidden_monsters", []))
+        rows = [r for r in s.kill_rows() if r[0] not in hidden_m]
         top = y
         for label, count, value in self._window(rows, "kills", int(self.cfg["max_kill_rows"])):
             col = "warn" if value is not None else "fg"
@@ -317,6 +329,7 @@ class Overlay:
                 hit(it, lambda v=value: self.ask_monster(v))
             text(R - 60, y, f"x{count}", self.f_small, "fg", anchor="ne")
             text(R, y, f"{fmt_int(s.per_hour(count))}/h", self.f_small, "dim", anchor="ne", glow=False)
+            self.row_hits.append((y, y + sh, "monsters", label))
             y += sh
         self._scrollbar("kills", len(rows), int(self.cfg["max_kill_rows"]), top, y, W)
         if not rows:
@@ -333,7 +346,8 @@ class Overlay:
         y += 6
 
         # drops
-        items = s.item_rows()
+        hidden_i = set(self.cfg.get("hidden_items", []))
+        items = [t for t in s.item_rows() if t.name not in hidden_i]
         text(L, y, "DROPS", self.f_mid)
         if s.own_kills:
             text(R, y, "per 100 kills", self.f_small, "dim", anchor="ne", glow=False)
@@ -347,6 +361,7 @@ class Overlay:
             text(R - 60, y, f"x{fmt_int(t.qty)}", self.f_small, "fg", anchor="ne")
             if s.own_kills:
                 text(R, y, f"{100 * t.qty / s.own_kills:.1f}", self.f_small, "dim", anchor="ne", glow=False)
+            self.row_hits.append((y, y + sh, "items", t.name))
             y += sh
         self._scrollbar("items", len(items), int(self.cfg["max_item_rows"]), top, y, W)
         if not items:
@@ -483,7 +498,9 @@ class Overlay:
             self.reader.paused.clear()
 
     def new_session(self) -> None:
+        history.save(self.session, self.mark)
         self.session = self._new_session()
+        self.mark = history.mark(self.session)
         self.flash("NEW SESSION", 3)
 
     def set_cfg(self, key, value) -> None:
@@ -504,9 +521,7 @@ class Overlay:
             return
 
         def ok(v):
-            self.session.set_map(v)
-            self.cfg["map"] = self.session.map_name
-            self.cfg.save()
+            self._change_map(v)
         self._prompt("WHICH MAP IS THIS?", "names are remembered per map", self.session.map_name,
                      lambda t: t.strip() or None, "TYPE A NAME", ok)
 
@@ -726,6 +741,87 @@ class Overlay:
 
         refresh()
 
+    def show_history(self) -> None:
+        """Every map you've trained on, best numbers per hour, and each run.
+        Includes the stretch you're on now so it's there to compare."""
+        if self.history_win and self.history_win.winfo_exists():
+            self.history_win.destroy()
+        th = self.th
+        win = tk.Toplevel(self.root, bg=th["bg"])
+        win.title("Phosphor Loot - training history")
+        win.attributes("-topmost", True)
+        self.history_win = win
+        win.bind("<Escape>", lambda _e: win.destroy())
+        txt = tk.Text(win, bg=th["bg"], fg=th["fg"], font=self.f_small, width=78, height=20, bd=0,
+                      highlightthickness=0, wrap="none", cursor="arrow", padx=10, pady=8)
+        bar = tk.Scrollbar(win, command=txt.yview)
+        txt.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
+        for tag in ("dim", "mid", "warn"):
+            txt.tag_configure(tag, foreground=th[tag])
+        txt.tag_configure("link", foreground=th["fg"], underline=False)
+        txt.tag_bind("link", "<Enter>", lambda _e: txt.configure(cursor="hand2"))
+        txt.tag_bind("link", "<Leave>", lambda _e: txt.configure(cursor="arrow"))
+        maps = history.load()
+        now_rec = history.record(self.session, self.mark)
+        if now_rec:                                    # the stretch in progress
+            cur = next((m for m in maps if m.name == now_rec["map"]), None)
+            run = history.Run(dict(now_rec, now=True), history.level_pct(
+                now_rec["start"], now_rec["end"], history.shared.read(history.XP_FILE, since=now_rec["start"] - 120)))
+            if cur:
+                cur.runs.insert(0, run)
+            else:
+                maps.insert(0, history.MapSummary(now_rec["map"], [run]))
+        state = {"open": maps[0].name if maps else None}
+
+        def num(v):
+            return "--" if v is None else fmt_int(v)
+
+        def pct(v):
+            return "--" if v is None else f"{v:.2f}%"
+
+        def draw():
+            txt.configure(state="normal")
+            txt.delete("1.0", "end")
+            if not maps:
+                txt.insert("end", "No training saved yet.\n\n", "mid")
+                txt.insert("end", "A run is saved when you change maps, start a new session or close the\n"
+                                  "app, once you've fought for at least a minute. Phosphor XP, if it's\n"
+                                  "running too, adds % of a level per hour.", "dim")
+                txt.configure(state="disabled")
+                return
+            hdr = f"{'MAP':34}{'TIME':>8}{'KILLS/H':>9}{'EXP/H':>9}{'MESOS/H':>10}{'LV/H':>8}\n"
+            txt.insert("end", hdr, "dim")
+            for i, m in enumerate(maps):
+                tag = f"map{i}"
+                mark = "v " if state["open"] == m.name else "> "
+                line = (f"{mark}{m.name[:32]:32}{fmt_dur(m.hours * 3600):>8}{num(m.per_hour('kills')):>9}"
+                        f"{num(m.per_hour('exp')):>9}{num(m.per_hour('mesos')):>10}{pct(m.lv_per_hour):>8}\n")
+                txt.insert("end", line, ("link", tag))
+                txt.tag_bind(tag, "<Button-1>", lambda _e, n=m.name: toggle(n))
+                if state["open"] != m.name:
+                    continue
+                for r in m.runs:
+                    when = "now" if r.rec.get("now") else time.strftime("%b %d %H:%M", time.localtime(r.rec["start"]))
+                    txt.insert("end", f"    {when:30}{fmt_dur(r.rec['active_sec']):>8}{num(r.per_hour('kills')):>9}"
+                                      f"{num(r.per_hour('exp')):>9}{num(r.per_hour('mesos')):>10}"
+                                      f"{pct(r.lv_per_hour):>8}\n", "mid")
+                drops = m.drops_per_100()[:8]
+                if drops:
+                    txt.insert("end", "    drops per 100 kills: ", "dim")
+                    txt.insert("end", ",  ".join(f"{k} {v:.1f}" for k, v in drops) + "\n", "dim")
+                txt.insert("end", "\n")
+            txt.insert("end", "\nClick a map to show its runs. LV/H needs Phosphor XP running at the same time.",
+                       "dim")
+            txt.configure(state="disabled")
+
+        def toggle(name):
+            state["open"] = None if state["open"] == name else name
+            draw()
+
+        draw()
+
     # ---------------------------------------------------------------- window
     def quit(self) -> None:
         if self._closing:
@@ -738,6 +834,7 @@ class Overlay:
         self.cfg.save()
         self.monsters.save()
         self.items_book.save()
+        history.save(self.session, self.mark)
         self.reader.stop()
         self.hotkeys.stop()
         self.root.destroy()
@@ -761,6 +858,25 @@ class Overlay:
             self.cfg["x"], self.cfg["y"] = self.root.winfo_rootx(), self.root.winfo_rooty()
         self.cfg.save()
 
+    # ---------------------------------------------------------------- hiding rows
+    def hide_row(self, kind: str, label: str) -> None:
+        """Hide a monster or drop from the lists, everywhere and for good
+        (until shown again). It still counts in the totals and the history."""
+        key = f"hidden_{kind}"
+        if label not in self.cfg[key]:
+            self.set_cfg(key, self.cfg[key] + [label])
+        self._render()
+
+    def show_row(self, kind: str, label: str) -> None:
+        key = f"hidden_{kind}"
+        self.set_cfg(key, [x for x in self.cfg[key] if x != label])
+        self._render()
+
+    def show_all_rows(self) -> None:
+        self.set_cfg("hidden_monsters", [])
+        self.set_cfg("hidden_items", [])
+        self._render()
+
     def _run_click(self, action) -> None:
         self._click_job = None
         action()
@@ -771,6 +887,12 @@ class Overlay:
                                     activebackground=th["glow"], activeforeground=th["fg"], font=self.f_small)
         m = mk(self.root)
         hk = self.cfg["hotkeys"]
+        row = next(((kind, label) for y0, y1, kind, label in self.row_hits if y0 <= e.y < y1), None)
+        if row and not self.cfg.get("compact"):
+            kind, label = row
+            m.add_command(label=f'Hide "{self._fit(label, 260, self.f_small)}"',
+                          command=lambda: self.hide_row(kind, label))
+            m.add_separator()
         m.add_command(label=("Resume" if self.session.paused else "Pause") + f"    [{hk['pause']}]",
                       command=self.toggle_pause)
         m.add_command(label="New session", command=self.new_session)
@@ -782,10 +904,22 @@ class Overlay:
             idl.add_radiobutton(label=lbl, value=secs, variable=iv,
                                 command=lambda v=secs: self.set_cfg("idle_pause_sec", v))
         m.add_cascade(label="Stop the clock when no EXP", menu=idl)
+        m.add_command(label="Training history...", command=self.show_history)
         m.add_command(label="Set map name...", command=self.ask_map)
         vm = tk.BooleanVar(value=bool(self.cfg.get("auto_map", True)))
         m.add_checkbutton(label="Read map name from the minimap", variable=vm,
                           command=lambda: self.set_cfg("auto_map", not self.cfg.get("auto_map", True)))
+        hidden = [("monsters", x) for x in self.cfg.get("hidden_monsters", [])] + \
+                 [("items", x) for x in self.cfg.get("hidden_items", [])]
+        hm = mk(m)
+        for kind, label in hidden:
+            hm.add_command(label=f"Show {label}", command=lambda k=kind, lb=label: self.show_row(k, lb))
+        if hidden:
+            hm.add_separator()
+            hm.add_command(label="Show all", command=self.show_all_rows)
+        else:
+            hm.add_command(label="Right-click a monster or drop to hide it", state="disabled")
+        m.add_cascade(label=f"Hidden rows ({len(hidden)})", menu=hm)
         m.add_separator()
         n = len(self.reader.tracker.unreadable)
         m.add_command(label=f"Teach the reader ({n})...", command=self.show_teach,
@@ -866,11 +1000,61 @@ class Overlay:
         elif result == "fail":
             self.flash("UPDATE FAILED - OLD VERSION KEPT", 8)
 
+    # ---------------------------------------------------------------- updates
+    # At launch, before anything is tracked, a newer release is downloaded and
+    # installed straight away (the app restarts into it). Once tracking has
+    # started it never installs by itself: later checks only show a notice, so
+    # a session is never cut short by an update.
+    def _startup_update(self) -> None:
+        where = updater.app_dir()
+        if not (self.cfg.get("auto_update", True) and updater.parse_version(VERSION) and where
+                and updater.location_problem(where) is None):
+            self._begin_tracking()
+            return
+        self.update_busy = "CHECKING FOR UPDATES..."
+        self.root.after(STARTUP_UPDATE_SEC * 1000, self._startup_timeout)
+        stage = updater.staging_dir()
+
+        def work():
+            try:
+                rel = updater.latest_release()
+                mine = updater.parse_version(VERSION)
+                if not rel or not updater.is_newer(rel.version, mine):
+                    self.upd_q.put(("startup", None, f"up to date ({VERSION})"))
+                    return
+                if not rel.asset_url:
+                    self.upd_q.put(("startup", rel, f"{rel.tag} has no {updater.ASSET} yet"))
+                    return
+                stage.mkdir(parents=True, exist_ok=True)
+                z = updater.download(rel, stage / updater.ASSET, progress=lambda f: self.upd_q.put(("progress", f)))
+                self.upd_q.put(("startup_ready", updater.extract(z, stage / "new"), rel))
+            except Exception as e:
+                self.upd_q.put(("startup", None, f"failed: {e}"))
+        threading.Thread(target=work, daemon=True, name="loot-startup-update").start()
+
+    def _startup_timeout(self) -> None:
+        if self._starting:
+            self._log_update(f"startup update gave up after {STARTUP_UPDATE_SEC}s")
+            self._begin_tracking()
+
+    def _begin_tracking(self) -> None:
+        """Start reading the game (once), then keep an eye out for updates."""
+        if not self._starting or self._closing:
+            return
+        self._starting = False
+        self.update_busy = None
+        self.reader.start()
+        self.root.after(UPDATE_CHECK_MS, self._auto_check)
+
+    def _log_update(self, msg: str) -> None:
+        self.reader.log("update: " + msg)
+
     def _auto_check(self) -> None:
         if self._closing:
             return
         self.root.after(UPDATE_CHECK_MS, self._auto_check)
-        if self.cfg.get("auto_update", True) and updater.parse_version(VERSION) and not self.update_busy:
+        if self.cfg.get("auto_update", True) and updater.parse_version(VERSION) and not self.update_busy \
+                and not self.update_rel:
             self.check_updates(manual=False)
 
     def check_updates(self, manual: bool) -> None:
@@ -891,9 +1075,27 @@ class Overlay:
             except queue.Empty:
                 return
             kind = msg[0]
-            if kind == "checked":
+            if kind == "startup":
+                _k, rel, note = msg
+                self._log_update("startup check: " + note)
+                if rel:
+                    self.update_rel = rel              # still building: offer it later
+                self._begin_tracking()
+            elif kind == "startup_ready":
+                _k, new, rel = msg
+                if self._starting:
+                    self._log_update(f"installing {rel.tag} at startup")
+                    self._install(new, rel)
+                    if self._closing:
+                        return
+                    self._begin_tracking()             # install failed: carry on with this version
+                else:                                  # too slow: tracking already began
+                    self.update_rel = rel
+            elif kind == "checked":
                 _k, rel, manual, err = msg
                 mine = updater.parse_version(VERSION)
+                if not manual:
+                    self._log_update("check: " + (err or (rel.tag if rel else "no release")))
                 if err:
                     if manual:
                         self.flash(err.upper()[:60], 5)
@@ -915,6 +1117,9 @@ class Overlay:
                     return
             elif kind == "failed":
                 self.update_busy = None
+                if self._starting:
+                    self._log_update("startup update failed: " + str(msg[1]))
+                    self._begin_tracking()
                 self.flash(f"UPDATE FAILED: {msg[1]}"[:60], 8)
 
     def _dialog(self, title: str, body: str, buttons) -> None:
@@ -979,7 +1184,7 @@ class Overlay:
         self.quit()
 
     def run(self) -> None:
-        self.reader.start()
+        self.root.after(200, self._startup_update)
         self.root.mainloop()
 
 

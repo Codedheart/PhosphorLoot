@@ -222,6 +222,8 @@ if errorlevel 8 goto restore
 robocopy "%NEW%" "%APP%" /R:5 /W:1 /NP >> "%LOG%"
 if errorlevel 8 goto restore
 echo ok> "%RES%"
+rem installed by Phosphor Tools? tell it which version is here now
+if exist "%APP%\.phosphor-tools.json" (echo {{"tag": "{tag}", "updated_by": "app"}}> "%APP%\.phosphor-tools.json")
 goto launch
 
 :restore

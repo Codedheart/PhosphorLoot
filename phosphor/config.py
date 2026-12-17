@@ -42,6 +42,8 @@ DEFAULTS: dict = {
     "compact": False,           # double-click the overlay to switch
     "max_kill_rows": 6,         # rows shown at once; the rest scroll
     "max_item_rows": 8,
+    "hidden_monsters": [],      # rows hidden from the lists (right-click a row); still counted
+    "hidden_items": [],
     "hotkeys": {
         "pause": "ctrl+shift+F10",
         "clickthrough": "ctrl+shift+F11",

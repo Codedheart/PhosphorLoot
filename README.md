@@ -43,6 +43,13 @@ DROPS                    per 100 kills
 - The clock only runs while EXP is coming in. After 10 s without any, it shows **IDLE** and stops,
   so AFK time doesn't drag your rates down (**Right-click → Stop the clock when no EXP** to change it).
 
+## Updates
+
+When the downloaded app starts, it checks GitHub before it begins reading the game. If there's a
+newer release it installs it right away and reopens, so the update never lands in the middle of a
+session. While running it only looks once an hour and shows **UPDATE vX READY** at the bottom;
+that update goes in next time you start it. **Right-click → Check for updates** looks right away.
+
 ## Training history
 
 Every stretch you spend fighting on a map (a minute or more) is saved when you change maps, start a
