@@ -108,3 +108,51 @@ def test_meso_pickup_reads_and_parses():
     lines = read("meso_pickup")
     assert lines[0].text == "You have gained mesos (+569)"
     assert M.parse(lines[0].text, lines[0].colour) == M.Meso(569)
+
+
+def _draw(text, bg, alpha, colour=(255, 255, 255)):
+    """Draw a message the way the game does: each letter pixel plus a black
+    shadow pixel one step down-right, both at the line's opacity."""
+    pic = np.zeros((ocr.LINE_H, 0), bool)
+    for ch in text:
+        if ch == " ":
+            pic = np.hstack([pic, np.zeros((ocr.LINE_H, 4), bool)])
+            continue
+        if pic.shape[1]:
+            pic = np.hstack([pic, np.zeros((ocr.LINE_H, 1), bool)])
+        pic = np.hstack([pic, G.bitmap(G.BUILTIN[ch])])
+    h, w = bg.shape[:2]
+    ink = np.zeros((h, w), bool)
+    y0 = BOTTOM - ocr.BOX_TOP
+    ink[y0:y0 + ocr.LINE_H, w - 4 - pic.shape[1]:w - 4] = pic
+    shadow = np.zeros_like(ink)
+    shadow[1:, 1:] = ink[:-1, :-1]
+    shadow &= ~ink
+    img = bg.astype(np.float32)
+    img[shadow] *= 1 - alpha
+    img[ink] = img[ink] * (1 - alpha) + np.array(colour, np.float32) * alpha
+    return img.clip(0, 255).astype(np.uint8)
+
+
+def test_text_reads_the_same_over_dark_and_bright_backgrounds():
+    """Letter minus shadow is the line's opacity x ink colour whatever is
+    behind it, so a faded line over a bright, busy sprite reads as well as
+    over a dark cave, with the same strength."""
+    dark = np.full((160, 320, 3), 25, np.uint8)
+    # a bright, shaded sprite behind the whole line
+    yy, xx = np.mgrid[:160, :320]
+    shade = 150 + 35 * np.sin(xx / 9.0) * np.cos(yy / 7.0)
+    bright = np.stack([shade, shade - 10, shade - 30], -1)
+    msg = "You received EXP (+84)"
+    for alpha in (0.76, 0.5, 0.35):
+        reads = [ocr.read_column(_draw(msg, bg, alpha), BOTTOM, max_lines=1)[0] for bg in (dark, bright)]
+        assert [r.text for r in reads] == [msg, msg]
+        assert abs(reads[0].strength - reads[1].strength) < 0.15 * reads[0].strength
+
+
+def test_yellow_ink_stays_yellow_over_a_bright_background():
+    bright = np.full((160, 320, 3), 170, np.uint8)
+    ln = ocr.read_column(_draw("Bonus EXP for PARTY (+17)", bright, 0.5, (255, 255, 0)), BOTTOM, max_lines=1)[0]
+    assert ln.text == "Bonus EXP for PARTY (+17)" and ln.colour == "yellow"
+    ln = ocr.read_column(_draw("You received EXP (+84)", bright, 0.5), BOTTOM, max_lines=1)[0]
+    assert ln.colour != "yellow"

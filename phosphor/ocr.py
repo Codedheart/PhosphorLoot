@@ -8,10 +8,13 @@ How the text looks (MapleStory Classic, measured from 4K screenshots):
   * White ink = your own kill, yellow ink = party share / party bonus,
     greyish ink = item pickups.
 
-Finding the ink: the strokes are 1 px thin, so a pixel is ink when it is
-much brighter than the median of its 5x5 neighbourhood (a "top-hat"
-filter). That works over dark caves, bright skies and ropes alike, and it
-keeps working while a line fades.
+Finding the ink: every letter pixel has a dark shadow pixel one step
+down-right of it. Letter minus shadow is the line's opacity times the ink
+colour, whatever is behind the text, so that difference is the ink strength
+(see ink_gain). A pixel must also be brighter than the median of its 5x5
+neighbourhood (a "top-hat": strokes are 1 px thin), and its letter-minus-
+shadow must be white or yellow. Monsters, players and skill effects behind
+the column mostly fail one of those tests.
 
 Reading the ink: every glyph has an exact bitmap, so we match them against
 known templates (phosphor/glyphs.py plus any the user taught the app).
@@ -27,7 +30,15 @@ from . import glyphs as G
 LINE_H = 14            # native pixels between message lines
 BOX_TOP = 1            # rows of the 14-row line box above the capital letters
 INK_GAIN = 30          # how much brighter than the surroundings ink must be (0-255)
-REL_INK = 0.6
+REL_INK = 0.6          # a line's ink is all one strength: keep pixels within
+REL_MAX = 1.5          #   REL_INK..REL_MAX of the line's typical strength
+SHADOW_CAND = 25       # top-hat lift that counts as "maybe ink" when walking to a shadow
+MIN_LIFT = 6           # ink must be at least this much brighter than its surroundings
+LIFT_FRAC = 0.2        #   ...and at least this share of its strength
+COLOUR_TOL = 0.15      # how far letter-minus-shadow may stray from white or yellow
+COLOUR_ABS = 20.0
+YELLOW_BLUE = 0.3      # yellow ink: blue at most this share of red/green (measured 0.12)
+SHADOW_K = 0.85        # scales letter-minus-shadow onto the old 0-255 strength range
 SPACE_GAP = 4          # see _is_space
 
 
@@ -47,16 +58,60 @@ def _median5(a: np.ndarray) -> np.ndarray:
     return np.partition(st, 12, axis=0)[12]
 
 
+def _shadow_steps(cand: np.ndarray, limit: int = 8) -> np.ndarray:
+    """How many steps down-right each pixel's shadow is. The font's shadow sits
+    one pixel down-right of every letter pixel, so for most pixels that's 1;
+    along a diagonal stroke (the back-slash of an X) we walk to the stroke's end."""
+    h, w = cand.shape
+    k = np.ones((h, w), np.int16)
+    for y in range(h - 2, -1, -1):
+        nxt = cand[y + 1, 1:]
+        k[y, :w - 1] = np.where(nxt, np.minimum(k[y + 1, 1:] + 1, limit), 1)
+    return k
+
+
+def _at_shadow(a: np.ndarray, k: np.ndarray) -> np.ndarray:
+    h, w = a.shape
+    ys = np.minimum(np.arange(h)[:, None] + k, h - 1)
+    xs = np.minimum(np.arange(w)[None, :] + k, w - 1)
+    return a[ys, xs]
+
+
 def ink_gain(rgb: np.ndarray) -> np.ndarray:
-    """Per-pixel brightness above the local background, HxWx3 (float32).
-    Channels are (min(R,G), min(R,G), B): white, grey and yellow ink all lift
-    red and green together, and only yellow leaves blue behind."""
+    """Per-pixel ink strength, HxWx3 (float32), as (rg, rg, blue).
+
+    The game draws every letter pixel with a dark shadow pixel one step
+    down-right, both at the line's opacity. Over any background the letter
+    lifts the scene by opacity x (255 - background) and the shadow darkens it
+    by opacity x background, so letter minus shadow is opacity x ink colour:
+    the same for the whole line whether it sits over a dark cave, a bright
+    sky or a monster. That difference is the strength we use. A pixel also
+    has to be brighter than its neighbourhood (the top-hat), which rules out
+    the background pixel just up-left of a shadow.
+
+    Channels: red/green rise together for white, grey and yellow ink alike;
+    yellow ink leaves blue unchanged, so its blue strength is near zero.
+    Pixels whose letter-minus-shadow isn't white or yellow aren't ink."""
     a = rgb.astype(np.float32)
     rg = np.minimum(a[..., 0], a[..., 1])
     b = a[..., 2]
-    g_rg = rg - _median5(rg)
-    g_b = b - _median5(b)
-    return np.stack([g_rg, g_rg, g_b], axis=-1)
+    lift = rg - _median5(rg)
+    k = _shadow_steps(lift >= SHADOW_CAND)
+    d_r = a[..., 0] - _at_shadow(a[..., 0], k)
+    d_g = a[..., 1] - _at_shadow(a[..., 1], k)
+    d_b = b - _at_shadow(b, k)
+    d_rg = np.minimum(d_r, d_g)
+    ok = lift >= np.maximum(MIN_LIFT, LIFT_FRAC * d_rg)
+    # Letter minus shadow is opacity x ink colour, and the ink is only ever
+    # white/grey (equal R, G, B) or yellow (equal R and G, almost no blue).
+    # Sprite edges give all sorts of colours, so they drop out here.
+    top = np.maximum(np.maximum(d_r, d_g), 1.0)
+    slack = COLOUR_TOL * top + COLOUR_ABS      # the scene behind shifts it a little
+    ok &= np.abs(d_r - d_g) <= slack
+    ok &= (np.abs(d_b - top) <= slack) | (d_b <= YELLOW_BLUE * top + COLOUR_ABS)
+    g = np.where(ok, d_rg * SHADOW_K, np.minimum(lift, 0))
+    gb = np.where(ok, d_b * SHADOW_K, 0)
+    return np.stack([g, g, gb], axis=-1)
 
 
 def ink_mask(gain: np.ndarray, threshold: float = INK_GAIN) -> np.ndarray:
@@ -277,7 +332,7 @@ def read_column(rgb_native: np.ndarray, bottom_top: int, max_lines: int = 9,
         # the line relative to its own ink.
         g = np.minimum(gain[y0:y0 + LINE_H, :, 0], gain[y0:y0 + LINE_H, :, 1])
         level = float(np.median(g[m]))
-        m = g >= max(INK_GAIN, level * REL_INK)
+        m = (g >= max(INK_GAIN, level * REL_INK)) & (g <= level * REL_MAX)
         ck = G.key(m)
         hit = _CACHE.get(ck) if table is None and fuzzy is None else None
         if hit is None:

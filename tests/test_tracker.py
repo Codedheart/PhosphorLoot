@@ -226,3 +226,19 @@ def test_real_recording_busy_background_counts_each_message_once():
     got += [e.event for e in tr.flush(float(data["times"][-1]) + 1)]
     from phosphor.messages import Meso
     assert got == [Meso(118), Pickup("Decayed Charm", 1, "Etc")]
+
+
+def test_monster_walking_over_the_numbers_does_not_recount():
+    """A real 1.6 s stretch: the camera rides a platform and a monster walks
+    over the newest numbers, so the old lines above turn to junk. The junk
+    looked "brighter" than the empty slots it covered, which used to make the
+    tracker think four new messages had pushed the stack up (+20 / +4 counted
+    twice)."""
+    from phosphor import ocr
+    data = np.load(Path(__file__).parent / "fixtures" / "covered_numbers_recording.npz")
+    tr = Tracker()
+    got = []
+    for nat, t in zip(data["frames"], data["times"]):
+        got += [e.event for e in tr.update(ocr.read_column(nat, 116, max_lines=9), float(t))]
+    got += [e.event for e in tr.flush(float(data["times"][-1]) + 1)]
+    assert got == [Exp(20, False), PartyBonus(4), Exp(40, False), PartyBonus(8)]

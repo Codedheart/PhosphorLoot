@@ -238,8 +238,10 @@ class Tracker:
                 if self._ink(a) and not self._ink(b) and a.strength < FADED:
                     w = 0.3                             # an almost-faded line going out
                 cost += w * d
-                # ink only fades: much brighter than before means a different line
-                if self._ink(a) and self._ink(b):
+                # ink only fades: much brighter than before means a different
+                # line. (Not for junk: a sprite walking behind an empty slot
+                # makes "brighter" nonsense that says nothing about the stack.)
+                if self._ink(a) and present(b):
                     if b.strength > a.strength * 2 + 15:
                         cost += 2.0
                     elif b.strength > a.strength * 1.3 + 15:
