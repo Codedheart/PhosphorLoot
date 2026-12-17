@@ -44,6 +44,8 @@ class MapSeen:
     anchor: tuple[int, int] | None
 
 
+MIN_GAME_W, MIN_GAME_H = 800, 450   # smaller "MapleStory" windows are pop-ups, not the game
+STALL_SEC = 15.0     # the message area not changing at all for this long is suspicious
 MAP_EVERY = 2.0      # seconds between minimap checks (map changes aren't urgent)
 
 
@@ -108,21 +110,55 @@ class Reader(threading.Thread):
         self.map_anchor: tuple[int, int] | None = None
         self.next_map = 0.0                   # set to 0 to check the minimap right away
         self.last_map: MapSeen | None = None
+        self.window_info = ""
+        self.heartbeat = time.monotonic()     # last time the loop went round (the UI watches it)
+        self.last_change = time.monotonic()
+        self.stalled = False
 
     def stop(self) -> None:
         self._stop.set()
 
     # ------------------------------------------------------------ game window
     def locate_game(self) -> tuple[int, int, int, int] | None:
+        """The game's client area. Re-checked every few seconds: other windows
+        can carry "MapleStory" in their title too (a pop-up, a folder, a
+        launcher), so we take the biggest one, and never anything too small
+        to be the game."""
         now = time.monotonic()
         rect = winapi.client_rect(self._hwnd) if self._hwnd else None
-        if rect is None and now >= self._next_find:
-            self._next_find = now + 3.0
-            self._hwnd = winapi.find_window(self.cfg["window_titles"], exclude_titles=("Phosphor Loot",),
-                                            exclude_classes=_NOT_GAME)
-            rect = winapi.client_rect(self._hwnd) if self._hwnd else None
+        if now >= self._next_find or rect is None:
+            self._next_find = now + 5.0
+            best, best_area = None, 0
+            for hwnd, title, cls, _i in winapi.list_windows(
+                    self.cfg["window_titles"], exclude_titles=("Phosphor Loot",), exclude_classes=_NOT_GAME):
+                r = winapi.client_rect(hwnd)
+                if r is None or r[2] < MIN_GAME_W or r[3] < MIN_GAME_H:
+                    continue
+                if r[2] * r[3] > best_area:
+                    best, best_area = (hwnd, title, cls, r), r[2] * r[3]
+            if best is None:
+                self._hwnd, rect = None, None
+            else:
+                self._hwnd, rect = best[0], best[3]
+            info = f"{best[1]!r} [{best[2]}] {best[3][2]}x{best[3][3]} at {best[3][0]},{best[3][1]}" \
+                if best else "none (reading the primary screen)"
+            if info != self.window_info:
+                self.window_info = info
+                self.log(f"game window: {info}")
         self.game_rect = rect
         return rect
+
+    def log(self, msg: str) -> None:
+        """reader.log in the data folder: what the reader decided and why."""
+        from .config import data_dir
+        try:
+            path = data_dir() / "reader.log"
+            if path.exists() and path.stat().st_size > 200_000:
+                path.replace(path.with_suffix(".old.log"))
+            with path.open("a", encoding="utf-8") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+        except OSError:
+            pass
 
     def _fallback_screen(self, sct) -> tuple[int, int, int, int]:
         m = sct.monitors[1]                   # primary monitor: assume fullscreen game
@@ -146,12 +182,23 @@ class Reader(threading.Thread):
                 self._stop.wait(5.0)
 
     def _loop(self) -> None:
+        # If one pass ever takes longer than 10 s, Python writes where every
+        # thread was stuck to hang.log in the data folder (for debugging).
+        import faulthandler
+        from .config import data_dir
+        try:
+            self._hang_file = (data_dir() / "hang.log").open("a", encoding="utf-8")
+        except OSError:
+            self._hang_file = None
         last_bytes = None
         frames, fps_t = 0, time.monotonic()
         with new_mss() as sct:
             while not self._stop.is_set():
                 period = 1.0 / max(2.0, float(self.cfg["read_hz"]))
                 t0 = time.monotonic()
+                self.heartbeat = t0
+                if self._hang_file is not None:
+                    faulthandler.dump_traceback_later(10, repeat=False, file=self._hang_file)
                 if self.paused.is_set():
                     self._stop.wait(0.2)
                     continue
@@ -178,6 +225,16 @@ class Reader(threading.Thread):
                 now = time.monotonic()
                 changed = b != last_bytes
                 if changed:
+                    if self.stalled:
+                        self.stalled = False
+                        self.log("screen is changing again")
+                        self.out.put(Status(""))
+                    self.last_change = now
+                elif not self.stalled and now - self.last_change > STALL_SEC:
+                    self.stalled = True
+                    self.log(f"message area hasn't changed for {STALL_SEC:.0f}s; window: {self.window_info}")
+                    self.out.put(Status("SCREEN NOT CHANGING - RIGHT-CLICK > WHAT IT SEES"))
+                if changed:
                     last_bytes = b
                     self.last_lines = ocr.read_column(nat, box[4], max_lines=int(self.cfg["msg_lines"]))
                     self.last_native = nat
@@ -192,13 +249,14 @@ class Reader(threading.Thread):
                     if rec.done(now):
                         self.recorder = None
                         self.out.put(Status(f"RECORDED {rec.count} FRAMES"))
-                    elif changed:
-                        rec.add(nat, now, self.last_lines)
+                    elif changed or now - rec.last_add >= 1.0:
+                        rec.add(nat, now, self.last_lines)   # at least 1 frame/s, even if still
                 frames += 1
                 if t0 - fps_t >= 2.0:
                     self.fps = frames / (t0 - fps_t)
                     frames, fps_t = 0, t0
-                    self.out.put(Status("" if found else "NO GAME WINDOW - READING SCREEN"))
+                    self.out.put(Status("SCREEN NOT CHANGING - RIGHT-CLICK > WHAT IT SEES" if self.stalled
+                                           else "" if found else "NO GAME WINDOW - READING SCREEN"))
                 self._stop.wait(max(0.0, period - (time.monotonic() - t0)))
 
 
@@ -246,9 +304,13 @@ class Recorder:
         self.until = time.monotonic() + seconds
         self.t0 = time.monotonic()
         self.count = 0
+        self.last_add = 0.0
         self._csv = (folder / "frames.csv").open("w", newline="", encoding="utf-8")
         self._w = csv.writer(self._csv)
         self._w.writerow(["frame", "t", "lines"])
+
+    def note(self, text: str) -> None:
+        (self.folder / "info.txt").write_text(text, encoding="utf-8")
 
     def done(self, now: float) -> bool:
         if now >= self.until:
@@ -259,9 +321,11 @@ class Recorder:
     def add(self, nat: np.ndarray, now: float, lines) -> None:
         from PIL import Image
         self.count += 1
+        self.last_add = now
         name = f"frame_{self.count:05d}.png"
         Image.fromarray(nat).save(self.folder / name)
         self._w.writerow([name, f"{now - self.t0:.3f}", " | ".join(l.text for l in lines if l.text)])
+        self._csv.flush()                 # so a recording is useful even if the app is closed early
 
 
 def replay(folder: Path, bottom_row: int, lines: int = 9) -> list[tuple[float, Emitted]]:

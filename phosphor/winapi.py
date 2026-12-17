@@ -114,6 +114,43 @@ def find_window(title_parts: list[str], exclude_titles: tuple[str, ...] = (),
     return hits[min(hits)] if hits else None
 
 
+def list_windows(title_parts: list[str], exclude_titles: tuple[str, ...] = (),
+                 exclude_classes: tuple[str, ...] = ()) -> list[tuple[int, str, str, int]]:
+    """All visible top-level windows whose title contains one of ``title_parts``:
+    (hwnd, title, class, index of the part it matched)."""
+    if not IS_WIN:
+        return []
+    parts = [p.lower() for p in title_parts if p]
+    out: list[tuple[int, str, str, int]] = []
+
+    def cb(hwnd, _lp):
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            n = user32.GetWindowTextLengthW(hwnd)
+            if n <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            title = buf.value
+            if title in exclude_titles:
+                return True
+            low = title.lower()
+            for i, p in enumerate(parts):
+                if p in low:
+                    cls = ctypes.create_unicode_buffer(256)
+                    user32.GetClassNameW(hwnd, cls, 256)
+                    if not cls.value.startswith(exclude_classes):
+                        out.append((int(hwnd), title, cls.value, i))
+                    break
+        except Exception:
+            pass
+        return True
+
+    user32.EnumWindows(EnumWindowsProc(cb), 0)
+    return out
+
+
 def virtual_screen() -> tuple[int, int, int, int] | None:
     """(left, top, width, height) spanning all monitors."""
     if not IS_WIN:

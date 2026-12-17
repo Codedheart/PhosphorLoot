@@ -171,24 +171,41 @@ def _is_space(gap: int, left: str, right: str) -> bool:
     return gap == SPACE_GAP - 1 and left in "tf" and right.isupper()
 
 
+MAX_RUN = 64        # wider ink runs are background, not touching letters: don't search them
+
+
 def _read_run(bmp: np.ndarray, table, fuzzy) -> str | None:
     """A run of touching glyphs (usually just one). Exact lookup first, then
-    peel known glyphs off the left ("TY" in PARTY touch), then a tolerant match."""
-    key = G.key(bmp)
-    if key in table:
-        return table[key]
+    peel known glyphs off the left ("TY" in PARTY touch), then a tolerant match.
+    Remembers what each tail reads as, so the search stays quick however the
+    letters happen to combine."""
+    memo: dict[int, str | None] = {}
     w = bmp.shape[1]
-    for cw in range(min(w - 1, 9), 0, -1):
-        left = G.key(bmp[:, :cw])
-        if left in table:
-            rest = bmp[:, cw:]
-            while rest.shape[1] and not rest[:, 0].any():
-                rest = rest[:, 1:]
-            if rest.shape[1]:
-                tail = _read_run(rest, table, fuzzy)
-                if tail is not None:
-                    return table[left] + tail
-    return G.fuzzy_match(bmp, fuzzy)
+
+    def tail_from(x: int) -> str | None:
+        if x in memo:
+            return memo[x]
+        part = bmp[:, x:]
+        res = table.get(G.key(part))
+        if res is None and part.shape[1] <= MAX_RUN:
+            for cw in range(min(part.shape[1] - 1, 9), 0, -1):
+                left = table.get(G.key(part[:, :cw]))
+                if left is None:
+                    continue
+                nx = x + cw
+                while nx < w and not bmp[:, nx].any():
+                    nx += 1
+                if nx < w:
+                    rest = tail_from(nx)
+                    if rest is not None:
+                        res = left + rest
+                        break
+            if res is None:
+                res = G.fuzzy_match(part, fuzzy)
+        memo[x] = res
+        return res
+
+    return tail_from(0)
 
 
 def _fit_run(bmp: np.ndarray, fuzzy) -> str | None:
@@ -197,6 +214,8 @@ def _fit_run(bmp: np.ndarray, fuzzy) -> str | None:
     a rope behind the text, two glyphs touching). Every glyph placed must be
     a close fit, otherwise we give up and call it unknown."""
     w = bmp.shape[1]
+    if w > MAX_RUN:
+        return None
     ink = bmp.sum(axis=0)
     INF = float("inf")
     best: list[tuple[float, str | None]] = [(INF, None)] * (w + 1)

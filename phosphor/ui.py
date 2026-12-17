@@ -165,11 +165,37 @@ class Overlay:
         if self._closing:
             return
         try:
+            self._watch_reader()
             self._drain()
             self._drain_updates()
             self._render()
         finally:
             self.root.after(250, self._tick)
+
+    def _watch_reader(self) -> None:
+        """If the reader thread ever stops going round (it shouldn't), log it and
+        start a fresh one so tracking carries on."""
+        r = self.reader
+        if r.ident is None or self._closing:
+            return                                 # not started yet / shutting down
+        if not r.is_alive():
+            r.log("reader thread ended unexpectedly - restarting it")
+        elif r.paused.is_set() or time.monotonic() - r.heartbeat < 12.0:
+            return
+        else:
+            r.log("reader stopped responding for 12 s - see hang.log; restarting it")
+        r.stop()
+        r.out = queue.Queue()                      # anything it says later goes nowhere
+        fresh = Reader(self.cfg, self.q)
+        fresh.map_font = self.map_font
+        if r.lock.acquire(timeout=0.2):            # a stuck reader might be holding it
+            try:
+                fresh.tracker.unreadable = list(r.tracker.unreadable)
+            finally:
+                r.lock.release()
+        self.reader = fresh
+        fresh.start()
+        self.flash("READER RESTARTED (LOGGED FOR TALUS)", 6)
 
     def _drain(self) -> None:
         while True:
@@ -398,7 +424,10 @@ class Overlay:
 
     def start_recording(self, seconds: int = 60) -> None:
         folder = data_dir() / "recordings" / time.strftime("%Y%m%d-%H%M%S")
-        self.reader.recorder = Recorder(folder, seconds)
+        rec = Recorder(folder, seconds)
+        rec.note(f"game window: {self.reader.window_info}\nminimap: {self._map_debug()}\n"
+                 f"version: {self._version_label()}\n")
+        self.reader.recorder = rec
         self.flash(f"RECORDING {seconds}s...", seconds)
 
     def open_data(self) -> None:
@@ -592,7 +621,8 @@ class Overlay:
                           f"\n\ngame window: {'%dx%d' % (g[2], g[3]) if g else 'not found (reading screen)'}"
                           f"   reads/s: {self.reader.fps:.0f}"
                           f"   last shift: {self.reader.tracker.last_shift}"
-                          f"\nminimap: {self._map_debug()}")
+                          f"\nminimap: {self._map_debug()}"
+                          f"\nwindow: {self.reader.window_info}")
             win.after(250, refresh)
 
         refresh()
