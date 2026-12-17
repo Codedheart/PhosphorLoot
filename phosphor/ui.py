@@ -26,6 +26,7 @@ from .version import VERSION
 
 ASSETS = Path(__file__).parent / "assets"
 W_FULL = 320
+DOUBLE_MS = 300            # a click on a link waits this long in case it's a double-click
 UPDATE_CHECK_MS = 6 * 3600 * 1000
 UPDATE_FIRST_MS = 4000
 
@@ -74,6 +75,9 @@ class Overlay:
         self._menu_open = False
         self._press_at: tuple[int, int] | None = None
         self.hits: list[tuple[tuple[int, int, int, int], object]] = []
+        self.scroll = {"kills": 0, "items": 0}       # first row shown in each list
+        self.scroll_areas: list[tuple[int, int, str, int]] = []   # (top, bottom, list, max offset)
+        self._click_job: str | None = None
 
         self.root = tk.Tk()
         self.root.report_callback_exception = self._log_exc
@@ -89,6 +93,10 @@ class Overlay:
         self.canvas.bind("<B1-Motion>", self._drag_move)
         self.canvas.bind("<ButtonRelease-1>", self._drag_end)
         self.canvas.bind("<Button-3>", self._menu)
+        self.canvas.bind("<Double-Button-1>", self._double_click)
+        self.canvas.bind("<MouseWheel>", self._wheel)                       # Windows / macOS
+        self.canvas.bind("<Button-4>", lambda e: self._wheel(e, -1))        # X11
+        self.canvas.bind("<Button-5>", lambda e: self._wheel(e, 1))
         self.hotkeys = winapi.Hotkeys(self.cfg["hotkeys"], self.cmds.put)
         self.root.after_idle(self._after_mapped)
         self.root.after(250, self._tick)
@@ -210,6 +218,8 @@ class Overlay:
                 self.toggle_pause()
             elif cmd == "clickthrough":
                 self.set_cfg("click_through", not self.cfg["click_through"])
+            elif cmd == "compact":
+                self.toggle_compact()
         while True:
             try:
                 msg = self.q.get_nowait()
@@ -253,6 +263,7 @@ class Overlay:
         c, th, s = self.canvas, self.th, self.session
         c.delete("all")
         self.hits = []
+        self.scroll_areas = []
         W = max(W_FULL, int(self.f_mid.measure("M") * 32))
         L, R = 12, W - 12
         lh = self.f_mid.metrics("linespace")
@@ -272,6 +283,11 @@ class Overlay:
             box = c.bbox(item)
             if box:
                 self.hits.append((box, action))
+
+        if self.cfg.get("compact"):
+            y = self._render_compact(text, L, R, W, lh, sh)
+            self._finish_frame(W, y)
+            return
 
         # header
         text(L, y, "PHOSPHOR LOOT", self.f_small, "dim", glow=False)
@@ -293,7 +309,8 @@ class Overlay:
         text(R, y + (self.f_big.metrics("linespace") - lh) // 2, f"{fmt_int(kh)}/HR", self.f_mid, "mid", anchor="ne")
         y += self.f_big.metrics("linespace")
         rows = s.kill_rows()
-        for label, count, value in rows[: int(self.cfg["max_kill_rows"])]:
+        top = y
+        for label, count, value in self._window(rows, "kills", int(self.cfg["max_kill_rows"])):
             col = "warn" if value is not None else "fg"
             it = text(L + 6, y, self._fit(label, W - 120, self.f_small), self.f_small, col)
             if value is not None:
@@ -301,9 +318,7 @@ class Overlay:
             text(R - 60, y, f"x{count}", self.f_small, "fg", anchor="ne")
             text(R, y, f"{fmt_int(s.per_hour(count))}/h", self.f_small, "dim", anchor="ne", glow=False)
             y += sh
-        if len(rows) > int(self.cfg["max_kill_rows"]):
-            text(L + 6, y, f"+{len(rows) - int(self.cfg['max_kill_rows'])} more", self.f_small, "dim", glow=False)
-            y += sh
+        self._scrollbar("kills", len(rows), int(self.cfg["max_kill_rows"]), top, y, W)
         if not rows:
             text(L + 6, y, "waiting for your first kill...", self.f_small, "dim", glow=False)
             y += sh
@@ -323,7 +338,8 @@ class Overlay:
         if s.own_kills:
             text(R, y, "per 100 kills", self.f_small, "dim", anchor="ne", glow=False)
         y += lh
-        for t in items[: int(self.cfg["max_item_rows"])]:
+        top = y
+        for t in self._window(items, "items", int(self.cfg["max_item_rows"])):
             cut = t.name.endswith("...") or "?" in t.name
             it = text(L + 6, y, self._fit(t.name, W - 130, self.f_small), self.f_small, "warn" if cut else "fg")
             if cut:
@@ -332,9 +348,7 @@ class Overlay:
             if s.own_kills:
                 text(R, y, f"{100 * t.qty / s.own_kills:.1f}", self.f_small, "dim", anchor="ne", glow=False)
             y += sh
-        if len(items) > int(self.cfg["max_item_rows"]):
-            text(L + 6, y, f"+{len(items) - int(self.cfg['max_item_rows'])} more", self.f_small, "dim", glow=False)
-            y += sh
+        self._scrollbar("items", len(items), int(self.cfg["max_item_rows"]), top, y, W)
         if not items:
             text(L + 6, y, "nothing picked up yet", self.f_small, "dim", glow=False)
             y += sh
@@ -346,33 +360,111 @@ class Overlay:
         y += 4
         rule(y)
         y += 4
-        now = time.monotonic()
-        n_teach = len(self.reader.tracker.unreadable)
-        if self.update_busy:
-            foot, col, act = self.update_busy, "warn", None
-        elif self.status and now < self.status_until:
-            foot, col, act = self.status, "warn", None
-        elif self.update_rel:
-            foot, col, act = f"UPDATE {self.update_rel.tag} READY - CLICK", "warn", self.offer_update
-        elif self._map_needs_teaching():
-            foot, col, act = "NEW MAP NAME - CLICK TO TEACH", "warn", self.teach_map
-        elif n_teach:
-            foot, col, act = f"{n_teach} LINE{'S' if n_teach > 1 else ''} TO TEACH - CLICK", "warn", self.show_teach
-        elif self.reader_note:
-            foot, col, act = self.reader_note, "dim", None
-        else:
-            foot, col, act = "reading messages", "dim", None
+        foot, col, act = self._footer()
         it = text(L, y, self._fit(foot, W - 24, self.f_small), self.f_small, col, glow=False)
         if act:
             hit(it, act)
         y += sh + 6
+        self._finish_frame(W, y)
 
-        # scanlines, then keep 1-px rules above them so they never vanish
+    def _footer(self) -> tuple[str, str, object]:
+        now = time.monotonic()
+        n_teach = len(self.reader.tracker.unreadable)
+        if self.update_busy:
+            return self.update_busy, "warn", None
+        if self.status and now < self.status_until:
+            return self.status, "warn", None
+        if self.update_rel:
+            return f"UPDATE {self.update_rel.tag} READY - CLICK", "warn", self.offer_update
+        if self._map_needs_teaching():
+            return "NEW MAP NAME - CLICK TO TEACH", "warn", self.teach_map
+        if n_teach:
+            return f"{n_teach} LINE{'S' if n_teach > 1 else ''} TO TEACH - CLICK", "warn", self.show_teach
+        if self.reader_note:
+            return self.reader_note, "dim", None
+        return "reading messages", "dim", None
+
+    def _render_compact(self, text, L, R, W, lh, sh) -> int:
+        """Two lines: kills and mesos with their rates. A third only when
+        something needs the player (an update, lines to teach) or the clock
+        is stopped."""
+        s = self.session
+        y = 8
+        state = "PAUSED" if s.paused else "IDLE - NO EXP" if s.idle and s.own_kills else ""
+        text(L, y, f"KILLS {fmt_int(s.own_kills)}", self.f_mid)
+        text(R, y, f"{fmt_int(s.per_hour(s.own_kills))}/HR", self.f_mid, "mid", anchor="ne")
+        y += lh + 2
+        text(L, y, f"MESOS {fmt_int(s.mesos)}", self.f_mid, "mid")
+        text(R, y, f"{fmt_int(s.per_hour(s.mesos))}/HR", self.f_mid, "mid", anchor="ne")
+        y += lh
+        foot, col, act = self._footer()
+        if col == "warn":
+            it = text(L, y, self._fit(foot, W - 24, self.f_small), self.f_small, "warn", glow=False)
+            if act:
+                box = self.canvas.bbox(it)
+                if box:
+                    self.hits.append((box, act))
+            y += sh
+        elif state:
+            text(L, y, state, self.f_small, "warn" if s.paused else "dim", glow=False)
+            y += sh
+        return y + 6
+
+    def _finish_frame(self, W: int, y: int) -> None:
+        c, th = self.canvas, self.th
+        # scanlines, then keep 1-px rules and scrollbars above them so they never vanish
         for yy in range(0, y, 3):
             c.create_line(0, yy, W, yy, fill=th["scan"], stipple="" if winapi.IS_WIN else "gray50", tags=("scan",))
         c.tag_raise("rule")
+        c.tag_raise("bar")
         c.configure(width=W, height=y, bg=th["bg"])
         self.W = W
+
+    # ---------------------------------------------------------------- scrolling
+    def _window(self, rows: list, key: str, shown: int) -> list:
+        """The rows of a list that fit, starting at its scroll position."""
+        top = max(0, min(self.scroll[key], len(rows) - shown))
+        self.scroll[key] = top
+        return rows[top:top + shown]
+
+    def _scrollbar(self, key: str, total: int, shown: int, y0: int, y1: int, W: int) -> None:
+        if total <= shown or y1 <= y0:
+            return
+        c, th = self.canvas, self.th
+        most = total - shown
+        self.scroll_areas.append((y0, y1, key, most))
+        x = W - 6
+        c.create_line(x, y0 + 1, x, y1 - 1, fill=th["glow"], tags=("bar",))
+        h = y1 - y0
+        t0 = y0 + int(h * self.scroll[key] / total)
+        t1 = y0 + int(h * (self.scroll[key] + shown) / total)
+        c.create_rectangle(x - 1, t0 + 1, x + 1, max(t0 + 3, t1 - 1), fill=th["mid"], outline="", tags=("bar",))
+        # clicking the track above / below the thumb pages through the list
+        self.hits.append(((x - 6, y0, x + 6, t0), lambda: self.scroll_by(key, -shown)))
+        self.hits.append(((x - 6, t1, x + 6, y1), lambda: self.scroll_by(key, shown)))
+
+    def scroll_by(self, key: str, rows: int) -> None:
+        self.scroll[key] = max(0, self.scroll[key] + rows)       # clamped when drawn
+        self._render()
+
+    def _wheel(self, e, step: int | None = None) -> None:
+        if step is None:
+            step = -1 if e.delta > 0 else 1
+        for y0, y1, key, most in self.scroll_areas:
+            if y0 - 4 <= e.y <= y1 + 4:
+                self.scroll[key] = max(0, min(most, self.scroll[key] + step))
+                self._render()
+                return
+
+    def toggle_compact(self) -> None:
+        self.set_cfg("compact", not self.cfg.get("compact"))
+        self._render()
+
+    def _double_click(self, e) -> None:
+        if self._click_job:                     # the first click's action: cancel it
+            self.root.after_cancel(self._click_job)
+            self._click_job = None
+        self.toggle_compact()
 
     def _fit(self, t: str, room: int, font) -> str:
         if font.measure(t) <= room:
@@ -662,11 +754,16 @@ class Overlay:
         if start and abs(e.x_root - start[0]) < 4 and abs(e.y_root - start[1]) < 4:
             for (x0, y0, x1, y1), action in self.hits:       # a click, not a drag
                 if x0 - 3 <= e.x <= x1 + 3 and y0 - 2 <= e.y <= y1 + 2:
-                    action()
+                    # wait out a possible double-click (which switches the view)
+                    self._click_job = self.root.after(DOUBLE_MS, lambda a=action: self._run_click(a))
                     return
         if self.root.winfo_viewable():
             self.cfg["x"], self.cfg["y"] = self.root.winfo_rootx(), self.root.winfo_rooty()
         self.cfg.save()
+
+    def _run_click(self, action) -> None:
+        self._click_job = None
+        action()
 
     def _menu(self, e) -> None:
         th = self.th
@@ -677,6 +774,8 @@ class Overlay:
         m.add_command(label=("Resume" if self.session.paused else "Pause") + f"    [{hk['pause']}]",
                       command=self.toggle_pause)
         m.add_command(label="New session", command=self.new_session)
+        m.add_command(label=("Expand" if self.cfg.get("compact") else "Compact view")
+                      + f"    [{hk.get('compact', '')}]  (or double-click)", command=self.toggle_compact)
         idl = mk(m)
         iv = tk.IntVar(value=int(self.cfg.get("idle_pause_sec", 10)))
         for secs, lbl in ((0, "Off (always count)"), (10, "After 10 s"), (30, "After 30 s"), (60, "After 1 min")):

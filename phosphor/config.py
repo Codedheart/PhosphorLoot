@@ -39,11 +39,13 @@ DEFAULTS: dict = {
     "hide_from_capture": True,
     "auto_update": True,
     "theme": "green",
-    "max_kill_rows": 6,
+    "compact": False,           # double-click the overlay to switch
+    "max_kill_rows": 6,         # rows shown at once; the rest scroll
     "max_item_rows": 8,
     "hotkeys": {
         "pause": "ctrl+shift+F10",
         "clickthrough": "ctrl+shift+F11",
+        "compact": "ctrl+shift+F5",   # F6-F9 belong to Phosphor XP
     },
 }
 

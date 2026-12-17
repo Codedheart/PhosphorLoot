@@ -32,6 +32,28 @@ DROPS                    per 100 kills
   by the game. Once you pick up the full name once, or type it in, cut-off
   names are matched to it, preferring items seen on the same map.
 
+## Using the overlay
+
+- **Double-click** the overlay (or press **Ctrl+Shift+F5**) to switch to a two-line view with just
+  kills and mesos per hour. Double-click again to expand.
+- The monster and drop lists show a few rows at a time. **Scroll the mouse wheel** over a list to
+  see the rest, or click the thin bar on its right edge to page through it.
+- **Right-click a monster or drop → Hide** to take it off the list on every map. It still counts in
+  your totals and history. **Right-click → Hidden rows** brings rows back.
+- The clock only runs while EXP is coming in. After 10 s without any, it shows **IDLE** and stops,
+  so AFK time doesn't drag your rates down (**Right-click → Stop the clock when no EXP** to change it).
+
+## Training history
+
+Every stretch you spend fighting on a map (a minute or more) is saved when you change maps, start a
+new session or close the app. **Right-click → Training history…** lists every map with your time
+there and kills, EXP and mesos per hour, most recently played first; click a map to see each run and
+its drops per 100 kills.
+
+If [Phosphor XP](https://github.com/Codedheart/PhosphorXP) is running at the same time, it notes your
+level and % once a minute, and the history adds **% of a level per hour** for each run. The two apps
+don't need each other; they just share files in `%APPDATA%\Phosphor`.
+
 ## Naming monsters
 
 The kill message only shows EXP, not the monster. The first time a new EXP
@@ -76,6 +98,9 @@ Everything lives in `%APPDATA%\PhosphorLoot`:
 | `map_glyphs.json` | minimap letters you taught it |
 | `loot_log.csv` | every kill, share and pickup with a timestamp |
 | `recordings\` | frames from *Record messages* |
+
+Training history lives in `%APPDATA%\Phosphor\loot_sessions.jsonl` (with Phosphor XP's
+`xp_samples.jsonl` next to it), so both apps can read it.
 
 ## Running
 
