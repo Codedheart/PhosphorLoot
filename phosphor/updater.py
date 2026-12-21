@@ -18,9 +18,12 @@ import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -63,9 +66,46 @@ def is_newer(remote: tuple[int, ...], local: tuple[int, ...]) -> bool:
 
 
 # -------------------------------------------------------------------- GitHub
+def _ssl_context() -> ssl.SSLContext:
+    """Check GitHub's certificate the way Windows itself does (truststore). Python's own
+    check only reads root certificates already stored on the PC, and a fresh or rarely
+    used PC may not have GitHub's yet: then every check failed with COULDN'T REACH
+    GITHUB. Windows' check fetches a missing root, like a browser does. If truststore
+    isn't there (running from source), certifi's bundle is added to Python's check."""
+    try:
+        import truststore
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except Exception:
+        ctx = ssl.create_default_context()
+        try:
+            import certifi
+            ctx.load_verify_locations(certifi.where())
+        except Exception:
+            pass
+        return ctx
+
+
+def why(e: BaseException) -> str:
+    """A short, specific reason a GitHub request failed."""
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code in (403, 429):
+            return "GITHUB SAYS TOO MANY CHECKS - TRY IN AN HOUR"
+        if e.code == 404:
+            return "NO RELEASE FOUND ON GITHUB"
+        return f"GITHUB ERROR {e.code}"
+    reason = getattr(e, "reason", e)
+    if isinstance(reason, ssl.SSLCertVerificationError) or "CERTIFICATE" in str(reason).upper():
+        return "CAN'T VERIFY GITHUB'S CERTIFICATE (CHECK PC CLOCK)"
+    if isinstance(reason, (socket.timeout, TimeoutError)) or "timed out" in str(reason):
+        return "GITHUB TOOK TOO LONG TO ANSWER"
+    if isinstance(reason, socket.gaierror):
+        return "NO INTERNET (CAN'T LOOK UP GITHUB)"
+    return "COULDN'T REACH GITHUB"
+
+
 def _get(url: str, timeout: float):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/vnd.github+json"})
-    return urllib.request.urlopen(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout, context=_ssl_context())
 
 
 def release_from_api(data: dict) -> Release | None:
@@ -90,7 +130,7 @@ def latest_release(timeout: float = 8.0) -> Release | None:
         with _get(API_LATEST, timeout) as r:
             data = json.load(r)
     except Exception as e:
-        raise UpdateError("COULDN'T REACH GITHUB") from e
+        raise UpdateError(why(e)) from e
     return release_from_api(data)
 
 
