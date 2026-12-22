@@ -90,12 +90,23 @@ TABLE: dict[bytes, str] = {}
 FUZZY: list[tuple[str, np.ndarray, bool]] = []    # (char, bitmap, guessed)
 
 
+def merged(*sources: dict[str, list[str]] | None) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for src in sources:
+        for ch, specs in (src or {}).items():
+            out.setdefault(ch, [])
+            out[ch] += [s for s in specs if s not in out[ch]]
+    return out
+
+
 def rebuild(learned: dict[str, list[str]] | None = None) -> None:
-    """(Re)build lookup tables from the built-ins plus learned glyphs.
+    """(Re)build lookup tables from the built-ins, the variants that ship with
+    the app (assets/glyphs_default.json: how letters really look in game, so a
+    fresh install reads as well as a taught one) and anything taught on this PC.
     ``learned`` maps a char to one or more glyph specs."""
     TABLE.clear()
     FUZZY.clear()
-    learned = learned or {}
+    learned = merged(DEFAULT_LEARNED, learned)
     for ch, s in BUILTIN.items():
         if ch in GUESSED and learned.get(ch):
             continue                     # the real thing beats our guess
@@ -139,6 +150,9 @@ def load_learned(path: Path) -> dict[str, list[str]]:
         return {str(k): [str(s) for s in v] for k, v in data.items() if isinstance(v, list)}
     except (OSError, ValueError, AttributeError):
         return {}
+
+
+DEFAULT_LEARNED = load_learned(Path(__file__).parent / "assets" / "glyphs_default.json")
 
 
 def save_learned(path: Path, learned: dict[str, list[str]]) -> None:

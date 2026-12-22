@@ -386,17 +386,12 @@ class Overlay:
 
     def _footer(self) -> tuple[str, str, object]:
         now = time.monotonic()
-        n_teach = len(self.reader.tracker.unreadable)
         if self.update_busy:
             return self.update_busy, "warn", None
         if self.status and now < self.status_until:
             return self.status, "warn", None
         if self.update_rel:
             return f"UPDATE {self.update_rel.tag} READY - CLICK", "warn", self.offer_update
-        if self._map_needs_teaching():
-            return "NEW MAP NAME - CLICK TO TEACH", "warn", self.teach_map
-        if n_teach:
-            return f"{n_teach} LINE{'S' if n_teach > 1 else ''} TO TEACH - CLICK", "warn", self.show_teach
         if self.reader_note:
             return self.reader_note, "dim", None
         return "reading messages", "dim", None

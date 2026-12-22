@@ -65,7 +65,7 @@ class MapFont:
 
     def rebuild(self) -> None:
         self.templates: list[tuple[str, np.ndarray]] = [(c, G.bitmap(s)) for c, s in BUILTIN.items()]
-        for c, specs in self.learned.items():
+        for c, specs in G.merged(DEFAULT_LEARNED, self.learned).items():
             self.templates += [(c, G.bitmap(s)) for s in specs]
         # wider letters first: on a tie the fuller explanation wins
         self.templates.sort(key=lambda t: -t[1].shape[1])
@@ -256,6 +256,9 @@ def _segments(m: np.ndarray) -> list[tuple[int, int]]:
 def _trim(m: np.ndarray) -> np.ndarray:
     cols = np.where(m.any(axis=0))[0]
     return m[:, cols[0]:cols[-1] + 1] if len(cols) else m
+
+
+DEFAULT_LEARNED = G.load_learned(Path(__file__).parent / "assets" / "map_glyphs_default.json")
 
 
 def load(path: Path) -> MapFont:
