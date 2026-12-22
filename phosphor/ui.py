@@ -314,6 +314,8 @@ class Overlay:
         rule(y)
         y += 6
 
+        num = max(60, self.f_small.measure("1,000/h") + 4)     # last column: follows Windows display scaling
+
         # kills
         kh = s.per_hour(s.own_kills)
         text(L, y, f"KILLS {fmt_int(s.own_kills)}", self.f_big)
@@ -324,10 +326,10 @@ class Overlay:
         top = y
         for label, count, value in self._window(rows, "kills", int(self.cfg["max_kill_rows"])):
             col = "warn" if value is not None else "fg"
-            it = text(L + 6, y, self._fit(label, W - 120, self.f_small), self.f_small, col)
+            it = text(L + 6, y, self._fit(label, W - 2 * num, self.f_small), self.f_small, col)
             if value is not None:
                 hit(it, lambda v=value: self.ask_monster(v))
-            text(R - 60, y, f"x{count}", self.f_small, "fg", anchor="ne")
+            text(R - num, y, f"x{count}", self.f_small, "fg", anchor="ne")
             text(R, y, f"{fmt_int(s.per_hour(count))}/h", self.f_small, "dim", anchor="ne", glow=False)
             self.row_hits.append((y, y + sh, "monsters", label))
             y += sh
@@ -336,7 +338,7 @@ class Overlay:
             text(L + 6, y, "waiting for your first kill...", self.f_small, "dim", glow=False)
             y += sh
         elif any(v is not None for _l, _c, v in rows):
-            text(L + 6, y, "click a ? row to name that monster", self.f_small, "dim", glow=False)
+            text(L + 6, y, "click a ? row to name it", self.f_small, "dim", glow=False)
             y += sh
         if s.share_count:
             text(L + 6, y, f"party kills {fmt_int(s.share_count)}  +{fmt_int(s.share_exp)} exp", self.f_small, "mid")
@@ -355,10 +357,10 @@ class Overlay:
         top = y
         for t in self._window(items, "items", int(self.cfg["max_item_rows"])):
             cut = t.name.endswith("...") or "?" in t.name
-            it = text(L + 6, y, self._fit(t.name, W - 130, self.f_small), self.f_small, "warn" if cut else "fg")
+            it = text(L + 6, y, self._fit(t.name, W - 2 * num - 10, self.f_small), self.f_small, "warn" if cut else "fg")
             if cut:
                 hit(it, lambda n=t.name: self.ask_item(n))
-            text(R - 60, y, f"x{fmt_int(t.qty)}", self.f_small, "fg", anchor="ne")
+            text(R - num, y, f"x{fmt_int(t.qty)}", self.f_small, "fg", anchor="ne")
             if s.own_kills:
                 text(R, y, f"{100 * t.qty / s.own_kills:.1f}", self.f_small, "dim", anchor="ne", glow=False)
             self.row_hits.append((y, y + sh, "items", t.name))
@@ -940,14 +942,7 @@ class Overlay:
             sub.add_radiobutton(label=f"{int(round(p * 100))}%", value=p, variable=ov,
                                 command=lambda p=p: self.set_cfg("opacity", p))
         m.add_cascade(label="Opacity", menu=sub)
-        pal = mk(m)
-        tv = tk.StringVar(value=self.cfg["theme"])
-        group = None
-        for key, name, grp, _col in themes.PALETTES:
-            if grp != group:
-                group = grp
-                pal.add_command(label=f"-- {grp.upper()} --", state="disabled")
-            pal.add_radiobutton(label=name, value=key, variable=tv, command=lambda k=key: self.set_cfg("theme", k))
+        pal, tv = self._palette_menu(m)
         m.add_cascade(label="Color palette", menu=pal)
         m.add_separator()
         if self.update_rel:
@@ -968,6 +963,48 @@ class Overlay:
         finally:
             m.grab_release()
             self.root.after(300, lambda: setattr(self, "_menu_open", False))
+
+    def _palette_menu(self, parent):
+        th = self.th
+        sub3 = tk.Menu(parent, tearoff=0, bg=th["bg"], fg=th["fg"], activebackground=th["glow"],
+                       activeforeground=th["fg"], font=self.f_small)
+        tv = tk.StringVar(value=self.cfg["theme"])
+        self._swatches = []
+        group = None
+        for key, name, grp, col in themes.PALETTES:
+            if grp != group:
+                group = grp
+                sub3.add_command(label=f"-- {grp.upper()} --", state="disabled", font=self.f_small)
+            sw = self._swatch(col)
+            self._swatches.append(sw)
+            # each entry is drawn in its own palette, so the list previews itself
+            sub3.add_radiobutton(label=f" {name}  ", image=sw, compound="left", value=key, variable=tv,
+                                 font=self.f_mid, background=col["bg"], foreground=col["fg"],
+                                 activebackground=col["glow"], activeforeground=col["fg"],
+                                 selectcolor=col["fg"],
+                                 command=lambda k=key: self.set_cfg("theme", k))
+        return sub3, tv
+
+    def _swatch(self, col: dict) -> ImageTk.PhotoImage:
+        """Small chip: palette background with its text colours as bars."""
+        h = max(12, self.f_mid.metrics("linespace") - 6)
+        w = h * 3
+        im = Image.new("RGB", (w, h), col["bg"])
+        px = im.load()
+        bars = (col["fg"], col["mid"], col["warn"])
+        bw = (w - 4 * 3) // 3
+        for i, c in enumerate(bars):
+            rgb = tuple(int(c[j:j + 2], 16) for j in (1, 3, 5))
+            x0 = 3 + i * (bw + 3)
+            for x in range(x0, x0 + bw):
+                for y in range(3, h - 3):
+                    px[x, y] = rgb
+        edge = tuple(int(col["dim"][j:j + 2], 16) for j in (1, 3, 5))
+        for x in range(w):
+            px[x, 0] = px[x, h - 1] = edge
+        for y in range(h):
+            px[0, y] = px[w - 1, y] = edge
+        return ImageTk.PhotoImage(im, master=self.root)
 
     def _menu_pos(self, m, cx: int, cy: int) -> tuple[int, int]:
         m.update_idletasks()
